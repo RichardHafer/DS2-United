@@ -19,9 +19,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "tools"))
-from ds2_paths import MODDING_TOOLS  # noqa: E402
+from ds2_paths import GAME_DIR  # noqa: E402
 
-MAP_TXT = Path(sys.argv[1]) if len(sys.argv) > 1 else MODDING_TOOLS / "port_build" / "dat0_contents" / "map.txt"
+MAP_TXT = Path(sys.argv[1]) if len(sys.argv) > 1 else GAME_DIR / "Dead Space 2 Modding Tools" / "port_build" / "dat0_contents" / "map.txt"
 CATALOG = ROOT / "analysis" / "catalog" / "entities.jsonl"
 OUT = ROOT / "src" / "generated_checkpoints.h"
 NAME = re.compile(r"^X(.{8})(.)_([0-9A-F]{7})_([0-9A-F]{7})_v\d+$", re.I)

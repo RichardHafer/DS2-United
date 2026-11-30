@@ -299,6 +299,9 @@ The `src/generated_*.h` tables are built from the extracted game data under
 so the plugin builds without it. The enemy pool and the other game-derived
 streams ship with the release, not with the code.
 
+The Python tools that read and write the game's archives and streams, and what they need, are
+described in [docs/TOOLS_SETUP.md](docs/TOOLS_SETUP.md).
+
 Addresses are specific to the Steam build. Signatures are matched at runtime,
 so an unsupported build fails safely and reports what it could not find.
 

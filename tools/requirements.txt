@@ -1,0 +1,7 @@
+# Python packages the offline tools import (Python 3.12). The stream tools themselves
+# (ds2str.py, ds2big.py, tg4extract.py) need only the standard library.
+numpy
+scipy
+Pillow
+pefile
+capstone
