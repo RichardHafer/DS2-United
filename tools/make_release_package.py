@@ -64,9 +64,9 @@ REPO_FILES = [
 # values cleared in the packed INI: (section, key), lower case; Peer1..PeerN count as Peer
 PERSONAL = {("nameplate", "name"), ("coop", "joinaddress"), ("coop", "peer"), ("coop", "machineindex"),
             ("coop", "hostid"), ("voices", "pack")}
-# Versus is not in the release: its sections and keys leave the packed INI, with the comment
+# Versus and its experimental directory are not in the release. Their settings leave the packed INI, with the comment
 # lines right above a removed key
-DROPPED_SECTIONS = {"versus", "versuspoints", "versusslashers", "versusskins"}
+DROPPED_SECTIONS = {"versus", "versuspoints", "versusslashers", "versusskins", "masterserver"}
 DROPPED_KEYS = {("bot", "versusdeaths"), ("bot", "versusrespawnms"), ("progress", "versusrows")}
 # values the release forces: (section, key) -> (value, why)
 FORCED = {("menu", "mode"): ("0", "versus is not in the release")}
@@ -117,6 +117,32 @@ def sha1(path):
     return s.hexdigest()
 
 
+def with_randomizer_sections(raw):
+    """The release INI as one merged file: the randomizer template's sections (DS2Randomizer.ini) the
+    INI lacks go to its end. Without a real [DS2Randomizer] section the plugin took the INI for an
+    unmerged one and read an old DS2Coop.ini left over from an earlier version instead (01.12.)."""
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    text = (raw[3:] if bom else raw).decode("utf-8", "surrogateescape")
+    newline = "\r\n" if "\r\n" in text else "\n"
+    have = {m.group(1).lower() for m in re.finditer(r"^\[([^\]\r\n]+)\]\s*$", text, re.M)}
+    template = (REPO / "DS2Randomizer.ini").read_text(encoding="utf-8", errors="surrogateescape").replace("\r\n", "\n")
+    blocks, current = [], None
+    for line in template.split("\n"):
+        m = re.match(r"^\[([^\]]+)\]\s*$", line)
+        if m:
+            current = [m.group(1), [line]]
+            blocks.append(current)
+        elif current is not None:
+            current[1].append(line)
+    added = [b for b in blocks if b[0].lower() not in have]
+    if not added:
+        return raw, []
+    tail = "\n\n".join("\n".join(lines).rstrip("\n") for _, lines in added)
+    text = text.rstrip("\r\n") + newline + newline + tail.replace("\n", newline) + newline
+    data = text.encode("utf-8", "surrogateescape")
+    return (b"\xef\xbb\xbf" + data if bom else data), ["merged the randomizer sections: " + ", ".join(b[0] for b in added)]
+
+
 def clean_ini(raw):
     """The release INI with the personal values cleared. Returns (bytes, notes)."""
     bom = raw.startswith(b"\xef\xbb\xbf")
@@ -133,7 +159,7 @@ def clean_ini(raw):
         if line.lstrip().startswith(";"):
             comments.append(line)
             continue
-        key = re.match(r"([A-Za-z0-9_]+)\s*=(.*?)(\r?\n)?$", line)
+        key = re.match(r"\s*([A-Za-z0-9_]+)\s*=(.*?)(\r?\n)?$", line)
         if key:
             name = key.group(1).lower()
             base = "peer" if re.fullmatch(r"peer\d*", name) else name
@@ -177,7 +203,7 @@ def main():
     ap.add_argument("--game", required=True, help="an installed Dead Space 2 folder with the mod's game data")
     ap.add_argument("--out", required=True, help="zip to write")
     ap.add_argument("--ini", default=str(REPO / "DS2United.ini"), help="release DS2United.ini")
-    ap.add_argument("--version", default="0.1.3")
+    ap.add_argument("--version", default="0.1.4")
     ap.add_argument("--list", action="store_true", help="print the plan, write nothing")
     ap.add_argument("--force", action="store_true", help="overwrite an existing zip")
     args = ap.parse_args()
@@ -191,8 +217,9 @@ def main():
             repo_plan.append((dst, p))
         else:
             missing.append(src)
-    ini_raw = Path(args.ini).read_bytes()
+    ini_raw, merged = with_randomizer_sections(Path(args.ini).read_bytes())
     ini_data, notes = clean_ini(ini_raw)
+    notes = merged + notes
 
     mp = REPO / "build" / "markerpatch-united" / "dinput8.dll"
     if mp.is_file() and b"MarkerPatchUnitedEdition" not in mp.read_bytes():
@@ -217,6 +244,16 @@ def main():
         return 1
     if args.list:
         return 0
+    # Private clips (third-party motion data: emotes, L4D2 downed/revive) must never ship.
+    private = (b"coop_emote_", b"coop_down_", b"coop_revive_")
+    for rel, p, _ in plan:
+        if not rel.lower().endswith((".str", ".bin", ".bnk")):
+            continue
+        data = Path(p).read_bytes()
+        hit = next((tag for tag in private if tag in data), None)
+        if hit:
+            print("REFUSED: %s holds %s clips; take them out of variants\\anims\\partner, rebuild and reinstall the pool" % (rel, hit.decode()))
+            return 1
     if out.exists() and not args.force:
         print("%s exists; --force overwrites it" % out)
         return 1

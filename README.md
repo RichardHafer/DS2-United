@@ -287,6 +287,9 @@ Visual Studio 2022 with the x86 toolchain and Python 3. `build_ds2coop.cmd`
 builds `build\DS2United.asi`; `scripts\build_tests.cmd` and the other
 `scripts\build_*_tests.cmd` build the unit tests. `tools\vcvars32.cmd` finds whichever edition is installed. safetyhook
 needs `std::expected`, hence `/std:c++latest`.
+OGG, MP3 and FLAC emote music needs `third_party/stb_vorbis/stb_vorbis.c`,
+`third_party/dr_libs/dr_mp3.h` and `third_party/dr_libs/dr_flac.h` (single files, public domain or MIT); without
+them the plugin builds with WAV only and logs it.
 
 `build_configurator.cmd` builds `DS2UnitedConfig.exe` with the C# compiler
 that ships with Windows (.NET Framework 4), no SDK needed.
@@ -311,7 +314,9 @@ Made by Richard Hafer.
 
 - The [Dead Space Modding](https://discord.com/invite/sWMRkYJ5JV) community for research, tests and feedback
 - [safetyhook](https://github.com/cursey/safetyhook) and [Zydis](https://github.com/zyantific/zydis) for hooking
+- Sean Barrett's [stb_vorbis](https://github.com/nothings/stb) (public domain or MIT) and David Reid's [dr_mp3 and dr_flac](https://github.com/mackron/dr_libs) (public domain or MIT-0) for OGG, MP3 and FLAC emote music
 - Wemino's [Marker Patch](https://github.com/Wemino/MarkerPatch), which the release ships in its own edition (GPL-2.0, source and patch in `third_party/MarkerPatch-United`)
+- Vandal (SmurgBurglar) and the [DS2 United super turbo championship edition](https://github.com/SmurgBurglar/DS2-United-super-turbo-championship-edition) fork for the damage factor, Divider, Hand Cannon and hit report fixes, the arena start fall guard, the fade of players in front of the camera and the Infector behaviour
 - Mark de Rune's [Dead Space 2 Multiplayer](https://www.nexusmods.com/deadspace2/mods/181) for the Outbreak maps, the game mode row's menu screen and the work on bringing console data to the PC build
 - Everyone who played test runs and sent logs
 

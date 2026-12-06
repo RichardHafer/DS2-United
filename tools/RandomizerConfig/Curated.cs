@@ -114,6 +114,18 @@ namespace DS2CoopConfig
             return t == "survival" || t == "all" ? null : "Use survival or all.";
         }
 
+        // a pad binding as coop_camtools::ParseBind reads it: button names joined with +, or none
+        static readonly string[] PadButtonNames = { "A", "B", "X", "Y", "LB", "RB", "L1", "R1", "BACK", "SELECT", "VIEW", "START", "MENU", "L3", "R3", "LS", "RS",
+                                                    "UP", "DOWN", "LEFT", "RIGHT", "DPADUP", "DPADDOWN", "DPADLEFT", "DPADRIGHT" };
+        static string PadButtons(string v)
+        {
+            string t = v.Replace(" ", "").Replace("\t", "");
+            if (t.Length == 0 || t.Equals("none", StringComparison.OrdinalIgnoreCase) || t == "0") return null;
+            foreach (string part in t.Split('+'))
+                if (!PadButtonNames.Contains(part.ToUpperInvariant())) return "Unknown button '" + part + "'. Use A, B, X, Y, LB, RB, Back, Start, L3, R3 or DpadUp/Down/Left/Right, joined with +.";
+            return null;
+        }
+
         static string SuitColor(string v)
         {
             return SuitColors.Contains(v.Trim().ToLowerInvariant()) ? null : "Use one of: " + string.Join(", ", SuitColors) + ".";
@@ -505,10 +517,28 @@ namespace DS2CoopConfig
                 .Under("Debug menu"));
             add(Key(Extras, "Debug", "Key", 45, "Debug menu key",
                 "Opens and closes the debug menu. 45 = Insert.", v => v < 0 || v > 255 ? 0 : v));
+#if EMOTES
+            // the emote clips are private and never in the release pool: the page only shows in a build with EMOTES
+            add(B(Extras, "Emotes", "Enabled", 0, "Emote wheel",
+                "Hold the wheel key while Isaac stands still: a round wheel opens, the mouse or the right stick picks an emote, letting go plays it. Moving ends it. Partners see it and bots nearby may join in. Experimental.")
+                .Under("Emotes"));
+            add(Key(Extras, "Emotes", "Key", 71, "Wheel key",
+                "Held, it opens the emote wheel; let go to play the pick. 71 = G.", v => v < 0 || v > 255 ? 71 : v));
+            add(T(Extras, "Emotes", "PadKey", "DpadDown", "Wheel pad button",
+                "Held for a moment, it opens the wheel; LB/RB switch the page, B cancels. A short tap still reaches the game. none = no pad button.", PadButtons));
+            add(Key(Extras, "Emotes", "PrevPageKey", 81, "Previous page key",
+                "While the wheel is open. 81 = Q.", v => v < 0 || v > 255 ? 81 : v));
+            add(Key(Extras, "Emotes", "NextPageKey", 69, "Next page key",
+                "While the wheel is open. 69 = E.", v => v < 0 || v > 255 ? 69 : v));
+            add(B(Extras, "Emotes", "BotsJoin", 1, "Bots join in",
+                "As the host, bots standing near you with nothing to do may play an emote with you."));
+            add(Dec(Extras, "Emotes", "EnemyRange", "12", 0, 100, "No emotes with enemies within (m)",
+                "0 = no check."));
+#endif
 
             // ---- Bots
             add(B(Bots, "Bot", "Enabled", 0, "Companion bots",
-                "Bots join a few seconds after the level stands, solo or as the host. They follow you, fight, pick up items and heal, and they cannot die.")
+                "Bots join a few seconds after the level stands, solo or as the host. They follow you, fight, pick up items and heal. In the story they cannot die unless Bots can die in the campaign is on.")
                 .Under("Squad")
                 .Warn(WhenCoopHalfOff("Bot.Enabled", "No bot joins")));
             add(C(Bots, "Bot", "Count", 1, 1, 3, "Number of bots",
@@ -570,6 +600,12 @@ namespace DS2CoopConfig
                 "After a fight the bots stomp fresh corpses near them and you until the loot drops, and pick it up. A corpse you stand at is yours."));
             add(B(Bots, "Bot", "LootContainers", 1, "Open crates and lockers",
                 "When calm, the bots open supply crates and lockers near you and pick up what drops. Locked ones and those the level needs stay shut."));
+            add(B(Bots, "Bot", "CampaignDeath", 0, "Bots can die in the campaign",
+                "A bot whose health runs out in the story dies, and after the respawn time below it comes back near you. It keeps its own guns, credits and power nodes, drops nothing, and its death never ends your game. Lifts and doors do not wait for a dead bot. The debug menu can switch this while you play.")
+                .Under("Dying"));
+            add(C(Bots, "Bot", "CampaignRespawnSeconds", 20, 5, 300, "Respawn time (s)",
+                "Seconds of game time from a bot's death to its return. Pause menus, cutscenes and scripted sequences do not count.")
+                .Warn(Needs("Bot.CampaignDeath", "Only used with Bots can die in the campaign on.")));
 
             // ---- Bots: the personalities ([Bot1] to [Bot3], src/runtime_coop_bot.inc LoadProfile and BuiltInProfile)
             string[] botNames = { "Vasquez", "Novak", "Harlan" };
@@ -586,7 +622,7 @@ namespace DS2CoopConfig
                 add(T(Bots, sec, "ForceSuit", "", who + ": always this suit", "One suit it always wears, owned or not. Empty: it picks from its favourites.",
                     v => Validators.PlainText(v, 63)));
                 add(T(Bots, sec, "FavoriteWeapons", "", who + ": favourite weapons",
-                    "Guns it buys and keeps first, comma separated: PlasmaCutter, PulseRifle, LineGun, Javelin, Ripper, Detonator, Flamethrower, SeekerRifle, ForceGun, ContactBeam.",
+                    "Guns it buys and keeps first, comma separated: PlasmaCutter, PulseRifle, LineGun, Javelin, Ripper, Detonator, Flamethrower, SeekerRifle, ForceGun, ContactBeam, RivetGun.",
                     v => Validators.PlainText(v, 95)));
                 add(C(Bots, sec, "ReactionMinMs", new long[] { 180, 300, 350 }[b], 0, 10000, who + ": quickest reaction (ms)",
                     "How long at least before it notices a new enemy, starts to follow or runs for a door."));
@@ -660,6 +696,8 @@ namespace DS2CoopConfig
                 "The most enemies alive at once, however many players and bots there are. Enemies alive at once itself is never lowered by it."));
             add(C(Survival, "Survival", "PauseSeconds", 20, 0, 600, "Break between waves (s)",
                 "The pause between two waves."));
+            add(B(Survival, "Survival", "Ubermorph", 1, "Ubermorph in boss waves",
+                "Every tenth wave brings the Ubermorph, which cannot be killed for good (the wave ends on its timer). Off: a heavy stand-in comes instead (Brute or Divider)."));
             add(B(Survival, "Survival", "VentSpawns", 1, "Enemies from vents",
                 "Enemies may also crawl out of the map's vents.")
                 .Warn(m => m.On("Survival.VentSpawns") && !m.On("DS2Randomizer.VentRebinding")
