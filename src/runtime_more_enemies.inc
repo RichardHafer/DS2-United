@@ -131,10 +131,26 @@ bool ConsumeHordeSilence(uint32_t hash) {
     return false;
 }
 
+// A send that was decided elsewhere (runtime_script_links.inc: the dying actor was
+// found, or a member was removed without dying) spends its share of the budget too.
+void SettleHordeSilence(uint32_t hash, bool swallowed) {
+    const auto found = hordeSilences.find(hash);
+    if (found == hordeSilences.end()) return;
+    std::lock_guard<std::mutex> guard(hordeSilenceLock);
+    auto& entry = found->second;
+    if (entry.generation != InterlockedCompareExchange(&hordeGeneration, 0, 0)) return;
+    ds2_links::Settle(entry.passes, entry.pending, swallowed);
+}
+
 // Stream teardown may hold an engine lock.
 void ClearHordeSilence() {
     InterlockedIncrement(&hordeGeneration);
 }
+
+int ScriptLinksOnDispatch(uint32_t hash);                 // runtime_script_links.inc
+bool scriptLinksWantDispatch = false;                 // set before InstallMoreEnemies
+void ScriptLinksDelivered(uint32_t hash, bool delivered);
+void ScriptLinksGameThread();
 
 // 0x00756C60: bool __cdecl(message*, flags); message+0 is the hash. Returns
 // false when the name is not in the table, which is what an unknown script
@@ -144,7 +160,13 @@ bool __cdecl OnDispatchMessage(void* message, int flags) {
     if (message && Read(reinterpret_cast<uintptr_t>(message), &hash, 4) && hash) {
         vent_gate::Note(hash);   // the MP maps' vents opening and closing
         objective_watch::Note(hash);   // and their objectives
-        if (ConsumeHordeSilence(hash)) {
+        // Whose death this is decides first; only a send nobody can be matched to
+        // falls back to the per-hash budget (passes first, then the copies).
+        const int verdict = ScriptLinksOnDispatch(hash);
+        if (verdict) SettleHordeSilence(hash, verdict == 2);
+        const bool swallow = verdict ? verdict == 2 : ConsumeHordeSilence(hash);
+        ScriptLinksDelivered(hash, !swallow);
+        if (swallow) {
             InterlockedIncrement(&hordeSendsSilenced);
             return true;
         }
@@ -825,6 +847,173 @@ bool ApplyPlacement(uint32_t actor, const ds2::ExtraSpawnRule& rule) {
     return true;
 }
 
+// Direct extras created on their spot. FuncSpawn's create call builds the actor at the packet
+// transform, its engine target's authored matrix, and moving entity and CMC afterwards did not
+// hold (28.11. mp_gov: survival enemies back on that spot 0.3 to 2 s later). OnLookup hands it
+// the rule's matrix instead (BirthPlacement), and this hook at 0x00ACB330 sends FuncSpawn into
+// its location branch (attributes+0x58) with that matrix.
+bool extraBirthPlacement = true;
+safetyhook::MidHook birthLocationHook;
+void OnBirthLocation(SafetyHookContext& ctx) {
+    auto* placement = birthPlacement;
+    if (!placement || !placement->replace || placement->frame != ctx.esp || placement->spawner != ctx.edi ||
+        !ctx.ebx || ctx.ebx != lastCreatedActor) return;
+    placement->locationApplied = true;
+    ctx.ebp = reinterpret_cast<uintptr_t>(placement->matrix);
+    ctx.eip = base + 0xACB36C;
+}
+bool birthLocationMatches = false;
+bool InstallBirthLocation() {
+    if (birthLocationHook) return true;
+    // add ebp,58h / mov ecx,ebp / call IsNullGuid; then the location branch: SetMatrix and CMC 0x00F72DC0
+    const unsigned char chooseLocation[] = {0x83,0xC5,0x58,0x8B,0xCD,0xE8,0x2B,0x61,0x53,0xFF};
+    const unsigned char applyLocation[] = {0x8B,0x06,0x8B,0x50,0x2C,0x55,0x8B,0xCE,0xFF,0xD2,0x56,0xE8,0x84,0xBA,0x9A,0xFF,
+        0x83,0xC4,0x04,0x85,0xC0,0x74,0x52,0x55,0x8B,0xC8,0xE8,0x35,0x7A,0x0A,0x00,0xEB,0x48};
+    unsigned char actual[sizeof(applyLocation)]{};
+    birthLocationMatches = Read(base + 0xACB330, actual, sizeof(chooseLocation)) && !std::memcmp(actual, chooseLocation, sizeof(chooseLocation)) &&
+        Read(base + 0xACB36C, actual, sizeof(applyLocation)) && !std::memcmp(actual, applyLocation, sizeof(applyLocation));
+    if (birthLocationMatches) birthLocationHook = safetyhook::create_mid(reinterpret_cast<void*>(base + 0xACB330), OnBirthLocation);
+    return static_cast<bool>(birthLocationHook);
+}
+// Rotation from the rule's yaw, else the spawner's own (FuncSpawn +0x60, what its placement uses).
+void FillBirthMatrix(BirthPlacement& p, const ds2::ExtraSpawnRule& rule, uintptr_t spawner) {
+    std::fill(std::begin(p.matrix), std::end(p.matrix), 0.0f);
+    p.matrix[0] = p.matrix[5] = p.matrix[10] = 1.0f;
+    if (rule.hasYaw) {
+        const double yaw = rule.yaw * 3.14159265358979 / 180.0;
+        p.matrix[0] = p.matrix[10] = static_cast<float>(std::cos(yaw));
+        p.matrix[8] = static_cast<float>(std::sin(yaw));
+        p.matrix[2] = -p.matrix[8];
+    } else {
+        float rows[12]{};
+        if (Read(spawner + 0x60, rows, sizeof(rows))) std::copy_n(rows, 12, p.matrix);
+    }
+    p.matrix[3] = p.matrix[7] = p.matrix[11] = 0.0f;
+    std::copy_n(rule.position, 3, p.matrix + 12);
+    p.matrix[15] = 1.0f;
+    p.spawner = spawner;
+}
+
+// The character branch of SimpleTeleport::Teleport (0x010B82B0), the warp the scripts use for
+// NPCs: the animation component's reset (0x00B96450 on the 0x00876760 component), then
+// CMC::HandleTeleport (0x00F73170: rotation, position and a forced zero-time update), then
+// Entity::SetTeleporting (0x007D0A80). Like the retail one only for a living actor (health
+// component, 0x00F55C70 == 0). Signatures are checked once.
+constexpr uint32_t kAnimResetComponent = 0x476760, kAnimReset = 0x796450, kMovementComponent = 0x476E00, kHandleTeleport = 0xB73170,
+                   kSetTeleporting = 0x3D0A80, kGetComponent = 0x3CF080, kHealthDead = 0xB55C70, kHealthTypeIndex = 0x1CA39BA;
+bool scriptTeleportReady = false;
+bool ScriptTeleportSignatures() {
+    const unsigned char anim[] = {0x8B,0x4C,0x24,0x04,0x85,0xC9,0x74,0x0E,0x0F,0xB6,0x05,0xDA,0x16,0x09,0x02,0x50,0xE8};
+    const unsigned char movement[] = {0x8B,0x4C,0x24,0x04,0x85,0xC9,0x74,0x0E,0x0F,0xB6,0x05,0x2A,0x44,0x0A,0x02,0x50,0xE8};
+    const unsigned char reset[] = {0xF6,0x41,0x38,0x20,0x74,0x1E,0x80,0xB9,0x90,0x00,0x00,0x00,0x00,0x75,0x1C,0xD9,0xEE,0x51,0xD9,0x1C,0x24};
+    const unsigned char teleport[] = {0x55,0x8B,0xEC,0x83,0xE4,0xF0,0x8B,0x45,0x08,0x83,0xEC,0x0C,0x56,0x50,0x8B,0xF1,0xE8};
+    const unsigned char teleportRet[] = {0x5E,0x8B,0xE5,0x5D,0xC2,0x04,0x00};
+    // the co-op plugin hooks SetTeleporting's first instruction (A1 BC D3 04 02, mov eax, frame)
+    const unsigned char setTail[] = {0x89,0x81,0x78,0x01,0x00,0x00,0xC3};
+    const unsigned char getComponent[] = {0x8B,0x51,0x48,0x33,0xC0,0x85,0xD2,0x74,0x0F,0x8B,0x41,0x44,0x8B,0x4C,0x24,0x04,0x0F,0xB6,0x44,0x08,0x0C,
+                                          0x8B,0x04,0x82,0xC2,0x04,0x00};
+    const unsigned char dead[] = {0x8A,0x81,0xC4,0x00,0x00,0x00,0xA8,0x02,0x75,0x13,0x0F,0x57,0xC0,0x0F,0x2F,0x81,0xE8,0x00,0x00,0x00};
+    unsigned char buffer[32]{};
+    auto matches = [&](uint32_t rva, const unsigned char* bytes, size_t size) {
+        return Read(base + rva, buffer, size) && !std::memcmp(buffer, bytes, size);
+    };
+    unsigned char first = 0;
+    return matches(kAnimResetComponent, anim, sizeof(anim)) && matches(kMovementComponent, movement, sizeof(movement)) &&
+           matches(kAnimReset, reset, sizeof(reset)) && matches(kHandleTeleport, teleport, sizeof(teleport)) &&
+           matches(kHandleTeleport + 0x37, teleportRet, sizeof(teleportRet)) && matches(kSetTeleporting + 5, setTail, sizeof(setTail)) &&
+           matches(kGetComponent, getComponent, sizeof(getComponent)) && matches(kHealthDead, dead, sizeof(dead)) &&
+           Read(base + kSetTeleporting, &first, 1) && (first == 0xA1 || first == 0xE9);
+}
+// matrix: 16 floats in rows, the position in 12..14.
+bool ScriptTeleport(uint32_t actor, const float* matrix) {
+    uint32_t vtable = 0;
+    unsigned char healthType = 0;
+    if (!scriptTeleportReady || !Read(actor, &vtable, 4) || vtable < base + 0x16A1000 || vtable > base + 0x1880000 ||
+        !Read(base + kHealthTypeIndex, &healthType, 1)) return false;
+    using GetComponent = uint32_t(__cdecl*)(uint32_t);
+    const uint32_t movement = reinterpret_cast<GetComponent>(base + kMovementComponent)(actor);
+    const uint32_t health = reinterpret_cast<uint32_t(__thiscall*)(uint32_t, unsigned)>(base + kGetComponent)(actor, healthType);
+    if (!movement || !health || (reinterpret_cast<int(__thiscall*)(uint32_t)>(base + kHealthDead)(health) & 0xFF) != 0) return false;
+    alignas(16) float aligned[16];
+    std::copy_n(matrix, 16, aligned);
+    if (const uint32_t anim = reinterpret_cast<GetComponent>(base + kAnimResetComponent)(actor))
+        reinterpret_cast<void(__thiscall*)(uint32_t)>(base + kAnimReset)(anim);
+    reinterpret_cast<void(__thiscall*)(uint32_t, const float*)>(base + kHandleTeleport)(movement, aligned);
+    reinterpret_cast<void(__thiscall*)(uint32_t)>(base + kSetTeleporting)(actor);
+    return true;
+}
+
+// Where each direct extra stood 0.1, 0.5, 1 and 3 s after its birth (16 at a time, 40 lines a
+// session). One that stands on its engine target's spot at 1 s gets the script teleport once.
+volatile LONG extraBirthsTried = 0, extraBirthsPacket = 0, extraBirthsLocation = 0, extraBirthsHeld = 0, extraBirthsMoved = 0,
+              extraBirthsWarped = 0, extraBirthsWarpFallback = 0, extraTraceLines = 0, extraTracesDropped = 0;
+struct ExtraTrace {
+    uint32_t actor = 0, vtable = 0;
+    Guid guid{};
+    DWORD bornAt = 0;
+    unsigned next = 0, warps = 0;
+    bool birth = false, location = false, haveOrigin = false;
+    float asked[3]{}, origin[3]{}, at[4][3]{};
+    float matrix[16]{};
+};
+ExtraTrace extraTraces[16];
+void NoteExtraBirth(uint32_t actor, const BirthPlacement& placement, bool birth) {
+    InterlockedIncrement(&extraBirthsTried);
+    if (placement.frame) InterlockedIncrement(&extraBirthsPacket);
+    if (placement.locationApplied) InterlockedIncrement(&extraBirthsLocation);
+    ExtraTrace* slot = nullptr;
+    for (auto& t : extraTraces) if (!t.actor) { slot = &t; break; }
+    if (!slot) { InterlockedIncrement(&extraTracesDropped); return; }
+    ExtraTrace t;
+    t.actor = actor;
+    if (!Read(actor, &t.vtable, 4) || !Read(actor + 0x24, t.guid.data(), 16)) return;
+    t.bornAt = GetTickCount();
+    t.birth = birth && placement.frame;
+    t.location = placement.locationApplied;
+    t.haveOrigin = placement.haveOrigin;
+    std::copy_n(placement.matrix + 12, 3, t.asked);
+    std::copy_n(placement.origin, 3, t.origin);
+    std::copy_n(placement.matrix, 16, t.matrix);
+    *slot = t;
+}
+float Gap(const float* a, const float* b) {
+    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+void SampleExtraTraces() {
+    static const DWORD kAt[4] = {100, 500, 1000, 3000};
+    const DWORD now = GetTickCount();
+    for (auto& t : extraTraces) {
+        if (!t.actor || now - t.bornAt < kAt[t.next]) continue;
+        uint32_t vtable = 0;
+        Guid guid{};
+        if (!Read(t.actor, &vtable, 4) || vtable != t.vtable || !Read(t.actor + 0x24, guid.data(), 16) || guid != t.guid ||
+            !Read(t.actor + 0xC0, t.at[t.next], 12)) { t.actor = 0; continue; }
+        if (t.next == 2 && t.haveOrigin && Gap(t.at[2], t.asked) > 5.0f && Gap(t.at[2], t.origin) <= 3.0f && !t.warps) {
+            ++t.warps;
+            ds2::ExtraSpawnRule rule;
+            rule.hasPosition = true;
+            std::copy_n(t.asked, 3, rule.position);
+            const bool warped = ScriptTeleport(t.actor, t.matrix);
+            if (warped || ApplyPlacement(t.actor, rule)) InterlockedIncrement(warped ? &extraBirthsWarped : &extraBirthsWarpFallback);
+        }
+        if (++t.next < 4) continue;
+        const bool held = Gap(t.at[1], t.asked) <= 3.0f;
+        InterlockedIncrement(held ? &extraBirthsHeld : &extraBirthsMoved);
+        if (InterlockedIncrement(&extraTraceLines) <= 40) {
+            char text[512];
+            std::snprintf(text, sizeof(text),
+                          "extra placement trace actor=%08X birth=%s asked=(%.1f %.1f %.1f) 0.1s=(%.1f %.1f %.1f) 0.5s=(%.1f %.1f %.1f) 1s=(%.1f %.1f %.1f) "
+                          "3s=(%.1f %.1f %.1f) -> %s; engine target spot %s(%.1f %.1f %.1f); teleported %u",
+                          t.actor, !t.birth ? "off" : t.location ? "packet+location" : "packet", t.asked[0], t.asked[1], t.asked[2], t.at[0][0], t.at[0][1],
+                          t.at[0][2], t.at[1][0], t.at[1][1], t.at[1][2], t.at[2][0], t.at[2][1], t.at[2][2], t.at[3][0], t.at[3][1], t.at[3][2],
+                          held ? "held" : "MOVED", t.haveOrigin ? "" : "unknown ", t.origin[0], t.origin[1], t.origin[2], t.warps);
+            placement::Queue(text);
+        }
+        t.actor = 0;
+    }
+}
+
 // Called from the SpawnDone hook, after the spawner and its attributes were
 // verified. Drives the spawner once per extra and places the result.
 unsigned RunExtraSpawns(uintptr_t spawner, uint32_t attributes, uint32_t trigger, uint32_t completion,
@@ -859,6 +1048,13 @@ unsigned RunExtraSpawns(uintptr_t spawner, uint32_t attributes, uint32_t trigger
         for (unsigned copy = 0; copy < rule.count; ++copy) {
             int parked = kMoreEnemiesCountSentinel;
             if (!WriteBytes(spawner + kFuncSpawnCount, &parked, sizeof(parked))) break;
+            BirthPlacement birth;
+            const bool direct = rule.arrival == ds2::ExtraArrival::Direct && rule.hasPosition && !birthPlacement;
+            if (direct) {
+                FillBirthMatrix(birth, rule, spawner);
+                birth.replace = extraBirthPlacement && birthLocationHook;
+                birthPlacement = &birth;
+            }
             forcedDonorIndex = donor;
             extraSpawnActive = true;
             lastCreatedActor = 0;
@@ -867,12 +1063,14 @@ unsigned RunExtraSpawns(uintptr_t spawner, uint32_t attributes, uint32_t trigger
             moreEnemiesInside = false;
             extraSpawnActive = false;
             forcedDonorIndex = SIZE_MAX;
+            if (direct) birthPlacement = nullptr;
             int after = 0;
             const bool made = Read(spawner + kFuncSpawnCount, &after, 4) && after != parked && lastCreatedActor;
             if (!made) { InterlockedIncrement(&extraSpawnsFailed); continue; }
             InterlockedIncrement(&extraSpawnsMade);
             ++madeCopies;
             if (rule.arrival == ds2::ExtraArrival::Direct && ApplyPlacement(lastCreatedActor, rule)) InterlockedIncrement(&extraSpawnsPlaced);
+            if (direct) NoteExtraBirth(lastCreatedActor, birth, birth.replace);
         }
     }
     TakeHordeMark(spawner);   // the extras marked the spawner too; not a horde
@@ -1023,6 +1221,14 @@ bool DriveForcedSpawn(uintptr_t spawner, const ds2::ExtraSpawnRule& rule, size_t
     using HandleEventsFn = void(__thiscall*)(void*, void*);
     int parked = kMoreEnemiesCountSentinel;
     bool made = false;
+    // survival sets its own placement before it gets here
+    BirthPlacement birth;
+    const bool ownBirth = rule.arrival == ds2::ExtraArrival::Direct && rule.hasPosition && !birthPlacement;
+    if (ownBirth) {
+        FillBirthMatrix(birth, rule, spawner);
+        birth.replace = extraBirthPlacement && birthLocationHook;
+        birthPlacement = &birth;
+    }
     if (WriteBytes(spawner + kFuncSpawnCount, &parked, sizeof(parked))) {
         forcedDonorIndex = donor;
         extraSpawnActive = true;
@@ -1035,11 +1241,13 @@ bool DriveForcedSpawn(uintptr_t spawner, const ds2::ExtraSpawnRule& rule, size_t
         int after = 0;
         made = Read(spawner + kFuncSpawnCount, &after, 4) && after != parked && lastCreatedActor;
     }
+    if (ownBirth) birthPlacement = nullptr;
     TakeHordeMark(spawner);
     if (!WriteBytes(spawner + kFuncSpawnCount, &authored, sizeof(authored))) InterlockedIncrement(&moreEnemiesRestoreFailed);
     if (hideCompletion && !WriteBytes(attributes + kSpawnAttrCompletionMessage, &completion, sizeof(completion)))
         InterlockedIncrement(&moreEnemiesRestoreFailed);
     if (made && rule.arrival == ds2::ExtraArrival::Direct && ApplyPlacement(lastCreatedActor, rule)) InterlockedIncrement(&extraSpawnsPlaced);
+    if (made && ownBirth) NoteExtraBirth(lastCreatedActor, birth, birth.replace);
     return made;
 }
 
@@ -1234,14 +1442,47 @@ void ExtraAreaTick() {
     }
 }
 
+// The fight these repeats were for is over (runtime_script_links.inc): queued
+// copies of it are dropped, and a pre-parked spawner still gets its retirement.
+// Game thread.
+unsigned DropDeferredRepeats(uint32_t deathHash) {
+    if (!deathHash) return 0;
+    DeferredRepeat dropped[kDeferredCapacity];
+    size_t count = 0;
+    {
+        std::lock_guard<std::mutex> guard(deferredLock);
+        for (size_t i = 0; i < deferredCount;) {
+            if (deferred[i].deathHash != deathHash) { ++i; continue; }
+            dropped[count++] = deferred[i];
+            deferred[i] = deferred[--deferredCount];
+        }
+    }
+    for (size_t i = 0; i < count; ++i) {
+        InterlockedIncrement(&moreEnemiesDeferredLost);
+        if (!dropped[i].retire) continue;
+        int max = -1;
+        uint32_t vtable = 0;
+        if (Read(dropped[i].spawner, &vtable, 4) && vtable == base + kFuncSpawnVtableRva &&
+            Read(dropped[i].attributes + kSpawnAttrMaxSpawn, &max, 4) && max > 0)
+            InterlockedIncrement(RetireVentSpawner(dropped[i].spawner, dropped[i].attributes, max) ? &ventRetiredSynthetic : &ventRetireFailed);
+        else
+            InterlockedIncrement(&ventRetireLost);
+    }
+    return static_cast<unsigned>(count);
+}
+
 // One repeat per tick at most, and only when its time has come. This is the
 // plugin's only periodic call on the game thread, so the stream graph recheck,
 // the placement key and the area rules ride along with it.
 void DrainDeferredRepeats() {
     if (survivalMachineTick) survivalMachineTick();
+    ScriptLinksGameThread();
     RecheckStreamGraph();
     placement::Poll();
+    infector_behavior::Tick();   // every NPC looked at often enough to see it alive
+    blind_copies::Tick();
     ExtraAreaTick();
+    SampleExtraTraces();
     ventq::Scan(GetTickCount());
     if ((!moreEnemies.enabled && !HordesActive()) || moreEnemiesInside) return;
     if (InterlockedCompareExchange(&moreEnemiesDeferred, 0, 0) ==
@@ -1580,6 +1821,7 @@ void LoadMoreEnemiesSettings(const std::string& ini) {
     moreEnemies.defaultTotal = static_cast<unsigned>(ConfigInt(ini, "MoreEnemies",
         "Default", 1, 1, static_cast<int>(ds2::kMoreEnemiesMaxPerTrigger)));
     extraSpawnsEnabled = ConfigInt(ini, "DS2Randomizer", "ExtraSpawns", 1, 0, 1) != 0;
+    extraBirthPlacement = ConfigInt(ini, "DS2Randomizer", "ExtraSpawnBirthPlacement", 1, 0, 1) != 0;
     swarmHorde = static_cast<unsigned>(ConfigInt(ini, "DS2Randomizer", "SwarmHorde", 6, 1, 12));
     packHorde = static_cast<unsigned>(ConfigInt(ini, "DS2Randomizer", "PackHorde", 4, 1, 12));
     // Hordes run with or without MoreEnemies (19.09.2026): a swarmer or pack
@@ -1650,6 +1892,13 @@ bool InstallMoreEnemies(FILE* log) {
         std::fprintf(log, "extra_spawns spawner registry %s at %08X (area rules can fire before the level's first spawn)\n",
                      spawnerCtorHook ? "hooked" : "OFF - constructor signature mismatch", static_cast<unsigned>(base + kFuncSpawnCtorRva));
     }
+    if (extraSpawnsEnabled || survivalWanted) {
+        InstallBirthLocation();
+        scriptTeleportReady = ScriptTeleportSignatures();
+        std::fprintf(log, "extra_spawns birth location (direct extras created on their spot): signature=%d hook=%d ExtraSpawnBirthPlacement=%d; "
+                          "script teleport signature=%d\n", birthLocationMatches ? 1 : 0, birthLocationHook ? 1 : 0, extraBirthPlacement ? 1 : 0,
+                     scriptTeleportReady ? 1 : 0);
+    }
     std::fprintf(log, "more_enemies vent retirement hook %s at %08X (SpawnDone %08X %s)\n",
                  beforeSpawnDoneHook ? "installed" : "OFF",
                  static_cast<unsigned>(base + kBeforeSpawnDoneRva),
@@ -1657,7 +1906,7 @@ bool InstallMoreEnemies(FILE* log) {
                  spawnDoneVerified ? "matches" : "MISMATCH");
     // survival reads the MP maps' vent windows off the same dispatch
     if (survivalWanted) { vent_gate::Watch(); objective_watch::Watch(); }
-    if (HordesActive() || moreEnemies.enabled || extraSpawnsEnabled || survivalWanted) {
+    if (HordesActive() || moreEnemies.enabled || extraSpawnsEnabled || survivalWanted || scriptLinksWantDispatch) {
         // push ecx / mov edx,[esp+8] / mov ecx,[edx] / push esi / mov esi,ecx / push edi / mov edi,[0x0204CD8C]
         static const unsigned char kDispatch[] = {0x51,0x8B,0x54,0x24,0x08,0x8B,0x0A,0x56,0x8B,0xF1,0x57,0x8B,0x3D,0x8C,0xCD,0x04,0x02};
         // Other plugins wrap the same dispatch; the shared lock in hook_site.h
@@ -1695,6 +1944,7 @@ void DrainDeferredRepeatsSafe() {
     if (DrainGuarded()) return;
     moreEnemiesInside = false;
     hordeCopy = false;
+    birthPlacement = nullptr;   // pointed into the unwound frame of DriveForcedSpawn or TryDirect
     const LONG n = InterlockedIncrement(&gameThreadFaults);
     if (n <= 5)
         ventq::Note("game thread work FAULT %08X (survival tick, stream graph, placement, vents, repeats): caught, the game goes on (%ld so far)",
@@ -1730,6 +1980,12 @@ void WriteMoreEnemiesDiagnostics(FILE* log, LONG& flushed) {
         std::fprintf(log, "extra_spawns made=%ld placed=%ld failed=%ld no_donor=%ld\n", InterlockedCompareExchange(&extraSpawnsMade, 0, 0),
                      InterlockedCompareExchange(&extraSpawnsPlaced, 0, 0), InterlockedCompareExchange(&extraSpawnsFailed, 0, 0),
                      InterlockedCompareExchange(&extraSpawnsNoDonor, 0, 0));
+        std::fprintf(log, "extra_spawns births tried=%ld packet=%ld location=%ld | at 0.5 s held=%ld moved=%ld | back on the engine target's spot at 1 s: "
+                          "teleported=%ld matrix=%ld | traces dropped=%ld\n", InterlockedCompareExchange(&extraBirthsTried, 0, 0),
+                     InterlockedCompareExchange(&extraBirthsPacket, 0, 0), InterlockedCompareExchange(&extraBirthsLocation, 0, 0),
+                     InterlockedCompareExchange(&extraBirthsHeld, 0, 0), InterlockedCompareExchange(&extraBirthsMoved, 0, 0),
+                     InterlockedCompareExchange(&extraBirthsWarped, 0, 0), InterlockedCompareExchange(&extraBirthsWarpFallback, 0, 0),
+                     InterlockedCompareExchange(&extraTracesDropped, 0, 0));
         lastExtras = extrasNow;
     }
     static LONG lastAreas = -1;

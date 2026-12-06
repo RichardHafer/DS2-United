@@ -25,18 +25,26 @@ struct SelectionFrame {
     Guid original{};
     ds2::native::ConstructionBinding binding{};
     bool applied = false;
+    // The source's and the donor's attribute headers and the source's component list,
+    // for runtime_script_links.inc (group, donor message fields).
+    unsigned sourceAttributes = 0, sourceComponents = 0, donorAttributes = 0;
 };
 thread_local SelectionFrame selectionFrames[16];
 // Extra spawns (runtime_more_enemies.inc) drive a spawner once more with the
 // donor already decided: OnLookup takes it instead of the plan, OnCreated
 // reports the actor so the caller can place it.
 thread_local size_t forcedDonorIndex = SIZE_MAX;
-struct DividerPlacement {
+// A survival direct spawn created on its own spot: OnLookup hands this matrix to the
+// create call as the packet transform, the location hook applies it in FuncSpawn's
+// location branch instead of the spawner's matrix.
+// With replace off it only records where the engine target would have put the actor.
+struct BirthPlacement {
     alignas(16) float matrix[16]{};
     uintptr_t spawner = 0, frame = 0;
-    bool locationApplied = false;
+    bool replace = true, locationApplied = false, haveOrigin = false;
+    float origin[3]{};
 };
-thread_local DividerPlacement* dividerPlacement = nullptr;
+thread_local BirthPlacement* birthPlacement = nullptr;
 thread_local bool extraSpawnActive = false;
 thread_local uint32_t lastCreatedActor = 0;
 // A survival vent spawn drives an MP slasher spawner whose target the catalog
@@ -152,6 +160,9 @@ const Guid kWithdrawnDonors[] = {
 // came from one scripted skybox spawner in chapter 2, which the director never drives).
 std::set<Guid> withdrawnForCampaign;
 bool directDonors = false;
+// Pool roots a direct donor stands in for. They stay off even when the scene lock
+// of their source is lifted for pool copies (the crash room pack boy, 37CA8E5B).
+std::set<Guid> supersededRoots;
 bool variantsEnabled = false;
 unsigned variantsLoaded = 0;
 // Severed twitchers (retargeted variant rows, 17.10.): their own switch, so they come
@@ -245,6 +256,8 @@ void LoadEnemyPool(const std::string& ini) {
     // that is understood it stays off unless asked for.
     directDonors = ConfigInt(ini, "DS2Randomizer", "DirectDonors", 0, 0, 1) != 0;
     if (globalTemplates && directDonors && !ds2::appendDirectDonors(pool)) { globalTemplates = false; poolStageFailed = "direct_donors"; }
+    if (globalTemplates && directDonors)
+        for (const auto& row : ds2::kDirectDonors) supersededRoots.insert(row.supersedes);
     // Withdrawn donors stay in the file but are never offered. The pack boy
     // stand-in came up without a single state machine in three friend logs
     // (18-22.09.2026). With DirectDonors=1 the root it supersedes stays off too.
@@ -273,7 +286,7 @@ void LoadEnemyPool(const std::string& ini) {
     for (auto& record : pool)
         if (record.sceneLocked && !IsSceneActor(record.guid)) {
             record.sceneLocked = false;
-            if (withdrawnForCampaign.count(record.guid)) continue;
+            if (withdrawnForCampaign.count(record.guid) || supersededRoots.count(record.guid)) continue;
             record.targetEnabled = GetPrivateProfileIntA("Targets", record.family.c_str(), 1, ini.c_str()) != 0;
             ++sceneCopiesFreed;
         }
@@ -599,10 +612,13 @@ void OnLookup(SafetyHookContext& ctx) {
                 InterlockedIncrement(&relaxedVentSwaps);
         }
         donor.transform = originalPacket.transform;
-        if (dividerPlacement && !dividerPlacement->frame && dividerPlacement->spawner == ctx.edi &&
-            forced && chosen.family == "DividerCore") {
-            dividerPlacement->frame = ctx.esp;
-            donor.transform = reinterpret_cast<uintptr_t>(dividerPlacement->matrix);
+        // SpawnInit builds the actor and its components at the packet transform, the
+        // engine target's authored matrix; moving entity and CMC afterwards did not hold
+        // (28.11. mp_gov: slashers and packs back on the security parts' spot).
+        if (birthPlacement && !birthPlacement->frame && birthPlacement->spawner == ctx.edi && forced) {
+            birthPlacement->frame = ctx.esp;
+            birthPlacement->haveOrigin = originalPacket.transform && Read(originalPacket.transform + 0x30, birthPlacement->origin, sizeof(birthPlacement->origin));
+            if (birthPlacement->replace) donor.transform = reinterpret_cast<uintptr_t>(birthPlacement->matrix);
         }
         // Keep the level's stream handle, not the donor's.
         //
@@ -621,6 +637,9 @@ void OnLookup(SafetyHookContext& ctx) {
             donor.field08 = originalPacket.field08;
         state->levelHandle = originalPacket.field08;
         state->donorHandle = donor.field08;
+        state->sourceAttributes = knownSource ? originalPacket.attributes : 0;
+        state->sourceComponents = knownSource ? originalPacket.componentSet : 0;
+        state->donorAttributes = donor.attributes;
         // Binding state is cleared at the matching post-create callback.
         std::memcpy(reinterpret_cast<void*>(ctx.eax), &donor, sizeof(donor));
         selectionStatus = static_cast<unsigned>(ds2::SelectionStatus::PacketReplaced);

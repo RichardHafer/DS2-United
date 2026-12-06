@@ -34,6 +34,7 @@
 #include "global_stream_lifetime.h"
 #include "global_pool.h"
 #include "survival.h"
+#include "survival_ahead.h"
 #include "coop_progress.h"
 #include "coop_mpmap.h"
 #include "coop_arena.h"
@@ -43,11 +44,13 @@
 #include "generated_objective_table.h"   // the Objective mode's messages per MP map
 #include "../third_party/safetyhook/safetyhook.hpp"
 #include "hook_site.h"
+#include "script_links.h"
 
 // File scope on purpose: this adapter declares ds2::schematics.
 #include "runtime_schematics.inc"
 #include "runtime_bench.inc"
 #include "death_message.h"
+#include "infector_corpses.h"  // [DS2Randomizer] InfectorIgnoresPlayer
 #include "runtime_service_guard.inc"
 #include "runtime_watchdog.inc"
 
@@ -189,10 +192,13 @@ bool CoopClient() {
 }
 #include "runtime_spawner_tools.inc"
 #include "runtime_placement.inc"
+#include "runtime_infector_behavior.inc"   // [DS2Randomizer] InfectorIgnoresPlayer
+#include "runtime_blind_copies.inc"        // [DS2Randomizer] RepairBlindCopies
 #include "runtime_selection.inc"
 #include "runtime_vent_gate.inc"
 #include "runtime_objective_watch.inc"
 #include "runtime_more_enemies.inc"
+#include "runtime_script_links.inc"
 #include "runtime_stream_probe.inc"
 #include "runtime_pool_ownership.inc"
 #include "runtime_navpower.inc"
@@ -427,15 +433,38 @@ void OnCreated(SafetyHookContext& ctx) {
                     // the enemy when it dies (death proxy).
                     if (item.fields == ds2::kDeathFields && wanted.hash) {
                         ds2_watchdog_runtime::ProxyDeath(ctx.eax, wanted.hash, wanted.name);
+                        // The shared attribute block may still hold another source's
+                        // message, written for an earlier actor of the same donor. This
+                        // actor sends it too when it dies; one send of it is swallowed
+                        // so that room counts each kill once.
+                        uint32_t standing = 0;
+                        if (header && Read(header + ds2::kAttributesBias + item.fields[0].offset, &standing, 4) &&
+                            standing && standing != wanted.hash && standing != item.carried.hash)
+                            ArmHordeSilence(standing, 1, 0);
                     }
                 }
                 lastDeathMessageRefusal = ds2::deathMessageResultName(result);
                 if (header) lastDeathMessageHeader = header;
             }
+            // The donor's own group and the message fields it brought from its level.
+            if (script_links::installed)
+                script_links::FixReplacement(static_cast<uint32_t>(ctx.eax), saved.original, haveSource, saved.sourceAttributes,
+                                             saved.sourceComponents, saved.donorAttributes, donor->family.c_str());
         }
     }
     if (saved.binding.packet) {
         InterlockedIncrement(saved.applied ? &bindingApplied : &bindingMissed);
+    }
+    // Scripts that name the authored enemy (its GUID, its group, its death message)
+    // find this arrival: runtime_script_links.inc.
+    if (ctx.eax && script_links::installed) script_links::ForgetAddress(static_cast<uint32_t>(ctx.eax));
+    if (ctx.eax && !survivalSpawnActive && script_links::installed) {
+        Guid source = saved.original;
+        if (source == Guid{}) Read(ctx.ebp + 0x0C, source.data(), 16);
+        const auto sourceRecord = std::lower_bound(pool.begin(), pool.end(), source,
+            [](const auto& record, const Guid& guid) { return record.guid < guid; });
+        if (sourceRecord != pool.end() && sourceRecord->guid == source)
+            script_links::NoteArrival(static_cast<uint32_t>(ctx.eax), source, sourceRecord->deathMessage.hash, replaced, moreEnemiesInside);
     }
     RecordRecentSpawner(ctx.edi, ctx.ebp, ctx.eax, saved.status, saved.guid);
     NoteSpawnerSpawn(ctx.edi);
@@ -602,6 +631,7 @@ DWORD WINAPI Worker(void* module) {
                      forced, trimmed, poolFamilyUnpackaged, poolPassiveDonors);
     }
     LoadMoreEnemiesSettings(ini);
+    script_links::Load(ini);
     if (survivalOnly) {
         moreEnemies.enabled = false;
         extraSpawnsEnabled = false;
@@ -688,6 +718,7 @@ DWORD WINAPI Worker(void* module) {
             exit_guard::Poll(log);
             if (frame_cap::installed) { frame_cap::WriteDiagnostics(log); perfdiag::WriteDiagnostics(log); }
             if (exit_guard::installed) exit_guard::WriteDiagnostics(log);
+            infector_behavior::WriteDiagnostics(log);
             std::fflush(log);
         }
     }
@@ -771,6 +802,8 @@ DWORD WINAPI Worker(void* module) {
     perfdiag::Install(log, ini);
     exit_guard::Install(log, ini, directory, frame_cap::installed);
     placement::Install(log, ini);
+    infector_behavior::Install(log, ini);
+    blind_copies::Install(log, ini);
     if (settings.enabled) {
         if (settings.ventRebinding && !InstallBindingHooks(log)) {
             settings.ventRebinding = false;
@@ -801,11 +834,14 @@ DWORD WINAPI Worker(void* module) {
         std::fprintf(log, "extra_spawns off: the selection hook is not installed (see the lookup or selection hook line above)\n");
     }
     // The repeat hook serves MoreEnemies and the swarm horde alike.
-    if ((moreEnemies.enabled || HordesActive() || extraSpawnsEnabled || survivalWanted) && !InstallMoreEnemies(log)) {
+    const bool linksNeedDispatch = settings.enabled && selectionHook && !survivalOnly && script_links::NeedsDispatch();
+    scriptLinksWantDispatch = linksNeedDispatch;
+    if ((moreEnemies.enabled || HordesActive() || extraSpawnsEnabled || survivalWanted || linksNeedDispatch) && !InstallMoreEnemies(log)) {
         moreEnemies.enabled = false;
         DisableHordes();
         std::fprintf(log, "more_enemies disabled; authored spawns are untouched\n");
     }
+    if (settings.enabled && selectionHook && !survivalOnly) script_links::Install(log);
     // Survival waves on a multiplayer map: needs the selection hook, the pool
     // and the FuncSpawn registry above, so it goes in after them.
     survival_rt::Install(log, directory);
@@ -901,15 +937,27 @@ DWORD WINAPI Worker(void* module) {
         if (listener_guard::installed) listener_guard::WriteDiagnostics(log);
         if (swarm_guard::installed || swarm_guard::collisionInstalled) swarm_guard::WriteDiagnostics(log);
         if (guid_redirect::installed) guid_redirect::WriteDiagnostics(log);
+        script_links::WriteDiagnostics(log);
         if (loot::installed) loot::WriteDiagnostics(log);
         if (frame_cap::installed) { frame_cap::WriteDiagnostics(log); perfdiag::WriteDiagnostics(log); }
         exit_guard::Poll(log);
         if (exit_guard::installed) exit_guard::WriteDiagnostics(log);
+            infector_behavior::WriteDiagnostics(log);
+            blind_copies::WriteDiagnostics(log);
         if (placement::installed) placement::WriteDiagnostics(log);
         survival_rt::WriteDiagnostics(log);
         static LONG lastFileSlotWaits = 0;
         const LONG slotWaits = InterlockedCompareExchange(&fileSlotWaits, 0, 0);
         if (slotWaits != lastFileSlotWaits) { std::fprintf(log, "pool_request file_slot_waits=%ld\n", slotWaits); lastFileSlotWaits = slotWaits; }
+        {
+            static LONG lastZoneWaits = 0, lastZoneLongest = 0;
+            const LONG zoneWaits = InterlockedCompareExchange(&poolZoneWaits, 0, 0), zoneLongest = InterlockedCompareExchange(&poolZoneWaitLongestMs, 0, 0);
+            if (zoneWaits != lastZoneWaits || zoneLongest != lastZoneLongest) {
+                std::fprintf(log, "pool_request waited for a busy zone set %ld time(s), longest %ld ms\n", zoneWaits, zoneLongest);
+                lastZoneWaits = zoneWaits;
+                lastZoneLongest = zoneLongest;
+            }
+        }
         {
             static LONG printedNote = 0;
             char note[sizeof(poolRequestNote)]{};
@@ -922,7 +970,7 @@ DWORD WINAPI Worker(void* module) {
                 "dispatched_resources_unverified", "stream_failed", "manager_destroyed", "thread_changed", "prerequisite_timeout", "manager_changed_without_teardown",
                 "level_release_unlocked_paused", "level_release_unlock_failed", "resume_waiting_for_root_release", "service_retirement_unverified",
                 "resume_waiting_for_service_retirement", "resume_waiting_for_service_recreation", "owned_graph_dispatched",
-                "loading_timeout_unlocked", "file_slots_busy"};
+                "loading_timeout_unlocked", "file_slots_busy", "waiting_for_zone_set"};
             std::fprintf(log, "stream_probe result=%s calls=%ld handle=%08lX selection_enabled=%d\n",
                 probeResult >= 0 && probeResult < static_cast<LONG>(std::size(reasons)) ? reasons[probeResult] : "unknown",
                 InterlockedCompareExchange(&streamProbeCalls, 0, 0), InterlockedCompareExchange(&streamProbeHandle, 0, 0), settings.enabled);

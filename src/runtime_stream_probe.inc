@@ -73,11 +73,26 @@ void SampleModelStreams(uint32_t manager) {
     }
 }
 
-void ReleaseModelStreams(uint32_t manager) {
+// StreamManager::Unload(handle) 0x0042C1E0 (thiscall, ret 4: StreamFromHandle, then Cancel(stream, 0)).
+// Unlock alone leaves a request that never dispatched in the queue with EXPLICIT_LOAD set
+// (28.11., read live after the timeout: pool and model streams at status 0, flags 0x160).
+constexpr uint32_t kStreamUnloadRva = 0x2C1E0;
+bool streamUnloadVerified = false;
+volatile LONG streamRequestsWithdrawn = 0;
+void WithdrawRequest(uint32_t manager, uint32_t handle) {
+    if (!streamUnloadVerified || !manager || !handle) return;
+    using Unload = void (__thiscall*)(void*, uint32_t);
+    reinterpret_cast<Unload>(base + kStreamUnloadRva)(reinterpret_cast<void*>(manager), handle);
+    InterlockedIncrement(&streamRequestsWithdrawn);
+}
+
+// withdraw: also take back requests that never reached status 3 (the loading timeout only).
+void ReleaseModelStreams(uint32_t manager, bool withdraw = false) {
     using Unlock = bool (__thiscall*)(void*, uint32_t);
     for (auto& state : modelStreams) {
         if (state.handle && state.locked && manager)
             reinterpret_cast<Unlock>(base + 0x34ACB0)(reinterpret_cast<void*>(manager), state.handle);
+        if (state.handle && withdraw && state.status != 3) WithdrawRequest(manager, state.handle);
         if (state.handle) InterlockedIncrement(&modelStreamsReleased);
         state = ModelStreamState{};
     }
@@ -99,6 +114,16 @@ FILE* streamProbeLog = nullptr;
 volatile LONG streamGraphMissing = -1;
 volatile LONG streamSelectionAllowed = 0;
 DWORD streamSelectionHoldoff = 0;
+// The zone set (StreamSetManager [0x0201C0BC], sets at +0x10, set 0) with nothing queued, loading
+// or unloading: Set::WorkComplete 0x007578E0 tests +0x99C, +0xC8 and +0x240 for zero. No manager
+// or no set (the frontend, early in a load) counts as idle.
+bool ZoneSetIdle() {
+    uint32_t manager = 0, sets = 0, zone = 0, queued = 1, unloading = 1, pending = 1;
+    if (!Read(base + 0x1C1C0BC, &manager, 4) || !manager || !Read(manager + 0x10, &sets, 4) || !sets || !Read(sets, &zone, 4) || !zone) return true;
+    return Read(zone + 0x99C, &queued, 4) && Read(zone + 0xC8, &unloading, 4) && Read(zone + 0x240, &pending, 4) && !queued && !unloading && !pending;
+}
+DWORD poolWaitStarted = 0;
+volatile LONG poolZoneWaits = 0, poolZoneWaitLongestMs = 0;
 
 void UpdateSelectionGate(bool ready, DWORD now) {
     if (!ready) {
@@ -811,6 +836,22 @@ void StreamUpdateBody(SafetyHookContext& ctx) {
     using State = ds2::GlobalStreamLifetime::State;
     if (streamLifetime.state == State::Waiting) {
         UpdateSelectionGate(false, now);
+        // Not while the zone set has work: it loads its members one at a time and waits for each
+        // one's ALL_DISPATCHED, which a stream posts once. A character package the set has queued
+        // but the pool loads first (as a parent) never reaches the set, which then waits forever
+        // (30.11.: every debug jump inside ds_2 sat in LOAD_CHECKPOINT, the rooms behind that
+        // member never came). Requested while the set is idle, the packages are already loading
+        // when a set asks for them, and the set leaves them alone, as on a start from the menu.
+        if (!ZoneSetIdle()) {
+            if (!poolWaitStarted) { poolWaitStarted = now ? now : 1; InterlockedIncrement(&poolZoneWaits); }
+            InterlockedExchange(&streamProbeResult, 22);
+            return;
+        }
+        if (poolWaitStarted) {
+            const LONG waited = static_cast<LONG>(now - poolWaitStarted);
+            if (waited > InterlockedCompareExchange(&poolZoneWaitLongestMs, 0, 0)) InterlockedExchange(&poolZoneWaitLongestMs, waited);
+            poolWaitStarted = 0;
+        }
         if (++streamProbeAttempts > 120) { InterlockedExchange(&streamProbeResult, 11); return; }
         const auto registry = ds2::native::inspectRegistry(manager, Read);
         if (registry.status != ds2::native::RegistryStatus::Stable || registry.count >= 32) {
@@ -862,14 +903,22 @@ void StreamUpdateBody(SafetyHookContext& ctx) {
         if (status == 3) {
             streamLoadingAttempts = 0;
         } else if (++streamLoadingAttempts > kStreamLoadingCeiling) {
-            // Give the lock back rather than hold a level hostage to the pool request.
-            ReleaseModelStreams(manager);
+            // Give the lock and the request back rather than hold a level hostage to the pool request.
+            // The branch runs again every second after that; only the first pass still holds the lock.
+            const bool firstPass = streamProbeLocked;
+            ReleaseModelStreams(manager, true);
             if (streamProbeLocked && streamLifetime.handle) {
                 using Unlock = bool (__thiscall*)(void*, uint32_t);
                 if (reinterpret_cast<Unlock>(base + 0x34ACB0)(reinterpret_cast<void*>(manager), streamLifetime.handle))
                     InterlockedIncrement(&streamReleaseUnlocks);
                 else
                     InterlockedIncrement(&streamReleaseFailures);
+            }
+            if (firstPass) WithdrawRequest(manager, streamLifetime.handle);
+            if (firstPass && streamProbeLog) {
+                std::fprintf(streamProbeLog, "stream_probe loading timeout: pool %08X status %d unlocked and withdrawn, withdrawn_total=%ld\n",
+                             streamLifetime.handle, status, InterlockedCompareExchange(&streamRequestsWithdrawn, 0, 0));
+                std::fflush(streamProbeLog);
             }
             streamProbeLocked = false;
             UnpinPrerequisiteStreams(manager);
@@ -978,6 +1027,13 @@ bool InstallStreamProbe(FILE* log) {
         }
         if (state == hook_site::State::Hooked)
             std::fprintf(log, "stream_probe rva=%08X carries another plugin's hook; calling through it\n", signature.rva);
+    }
+    {
+        static const unsigned char unloadBytes[] = {0x8B, 0x44, 0x24, 0x04, 0x56, 0x50, 0x8B, 0xF1};
+        unsigned char actual[sizeof(unloadBytes)]{};
+        streamUnloadVerified = Read(base + kStreamUnloadRva, actual, sizeof(actual)) && !std::memcmp(actual, unloadBytes, sizeof(actual));
+        std::fprintf(log, "stream_probe unload at %08X %s\n", static_cast<unsigned>(base + kStreamUnloadRva),
+                     streamUnloadVerified ? "verified (timed out requests are withdrawn)" : "MISMATCH (timed out requests are only unlocked)");
     }
     streamServiceCreateHook = safetyhook::create_mid(reinterpret_cast<void*>(base + 0x138E8), OnStreamServiceRetired);
     if (!streamServiceCreateHook) return false;

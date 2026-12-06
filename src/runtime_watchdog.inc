@@ -596,7 +596,8 @@ volatile LONG frameWorkRuns = 0, machineWorkRuns = 0;
 void RunQueuedWork();
 bool FrameDrives() {
     const LONG at = InterlockedCompareExchange(&frameWorkAt, 0, 0);
-    return at && GetTickCount() - static_cast<DWORD>(at) < 1000;
+    // signed: FrameWork stores the tick | 1, one ahead of GetTickCount() until the next tick
+    return at && static_cast<LONG>(GetTickCount() - static_cast<DWORD>(at)) < 1000;
 }
 
 // The twelve bytes the dispatch expects. Laid out by hand rather than by the
@@ -699,6 +700,23 @@ void ProxyDeath(uint32_t actor, uint32_t hash, const char* name) {
     std::lock_guard<std::mutex> guard(queueLock);
     if (proxyStaged >= std::size(proxyStaging)) { InterlockedIncrement(&stagingFull); return; }
     proxyStaging[proxyStaged++] = proxy;
+}
+
+// An actor the plugin deletes on purpose (a script removal, the end of a fight):
+// its proxy is dropped before the deletion is seen, so it is neither said nor
+// counted as lost (two lost in one pass read as a level teardown). Game thread.
+uint32_t forgetStaging[32]{};
+size_t forgetStaged = 0;
+volatile LONG proxiesForgotten = 0;
+void ForgetActor(uint32_t actor) {
+    if (!actor) return;
+    std::lock_guard<std::mutex> guard(queueLock);
+    if (forgetStaged < std::size(forgetStaging)) forgetStaging[forgetStaged++] = actor;
+    else InterlockedIncrement(&stagingFull);
+    for (size_t i = 0; i < proxyStaged;) {
+        if (proxyStaging[i].actor == actor) proxyStaging[i] = proxyStaging[--proxyStaged];
+        else ++i;
+    }
 }
 
 // Worker, under `lock`: a staged proxy takes its slot in the table.
@@ -1185,12 +1203,14 @@ void Poll(FILE* log, Reader& read) {
     if (!enabled) return;
     TrackRequest requests[std::size(trackStaging)];
     DeathProxy proxies[std::size(proxyStaging)];
-    size_t requestCount = 0, proxyCount = 0;
+    uint32_t forgets[std::size(forgetStaging)];
+    size_t requestCount = 0, proxyCount = 0, forgetCount = 0;
     {
         std::lock_guard<std::mutex> guard(queueLock);
         for (; requestCount < trackStaged; ++requestCount) requests[requestCount] = trackStaging[requestCount];
         for (; proxyCount < proxyStaged; ++proxyCount) proxies[proxyCount] = proxyStaging[proxyCount];
-        trackStaged = proxyStaged = 0;
+        for (; forgetCount < forgetStaged; ++forgetCount) forgets[forgetCount] = forgetStaging[forgetCount];
+        trackStaged = proxyStaged = forgetStaged = 0;
     }
     std::string out;
     {
@@ -1201,6 +1221,9 @@ void Poll(FILE* log, Reader& read) {
                 InterlockedIncrement(&tracked);
         }
         for (size_t p = 0; p < proxyCount; ++p) EnterDeathProxy(proxies[p]);
+        for (size_t f = 0; f < forgetCount; ++f)
+            for (auto& proxy : deathProxies)
+                if (proxy.actor == forgets[f]) { proxy = DeathProxy{}; InterlockedIncrement(&proxiesForgotten); }
         PollTracked(out, read);
     }
     if (!out.empty()) std::fputs(out.c_str(), log);
@@ -1295,11 +1318,12 @@ void WriteDiagnostics(FILE* log) {
         for (LONG i = 0; i < idleCount && i < 8; ++i) std::fprintf(log, " [sm %08X table %08X]", idledNotes[i].sm, idledNotes[i].tableId);
         std::fprintf(log, "\n");
     }
-    std::fprintf(log, "watchdog death_proxy registered=%ld sent=%ld unregistered=%ld lost=%ld faults=%ld full=%ld pending=%ld teardown=%ld no_dispatch=%ld\n",
+    std::fprintf(log, "watchdog death_proxy registered=%ld sent=%ld unregistered=%ld lost=%ld faults=%ld full=%ld pending=%ld teardown=%ld no_dispatch=%ld forgotten=%ld\n",
                  InterlockedCompareExchange(&proxiesRegistered, 0, 0), InterlockedCompareExchange(&proxiesSent, 0, 0),
                  InterlockedCompareExchange(&proxiesUnregistered, 0, 0), InterlockedCompareExchange(&proxiesLost, 0, 0),
                  InterlockedCompareExchange(&proxiesFaults, 0, 0), InterlockedCompareExchange(&proxiesFull, 0, 0), pending,
-                 InterlockedCompareExchange(&proxiesTeardown, 0, 0), InterlockedCompareExchange(&proxiesNoDispatch, 0, 0));
+                 InterlockedCompareExchange(&proxiesTeardown, 0, 0), InterlockedCompareExchange(&proxiesNoDispatch, 0, 0),
+                 InterlockedCompareExchange(&proxiesForgotten, 0, 0));
     std::fprintf(log, "watchdog release: messages=%ld no_message=%ld unregistered=%ld "
                       "identity_changed=%ld faults=%ld queued=%ld\n",
                  InterlockedCompareExchange(&messagesReleased, 0, 0),

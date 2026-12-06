@@ -473,7 +473,8 @@ def generated_spec(rows):
 
 
 def cmd_build(args):
-    run_tool("build_anim_banks.py")   # variants/anims -> the mod's own animation banks for the pool
+    # variants/anims and the emote library -> the mod's own animation banks for the pool
+    run_tool("build_anim_banks.py", *(["--no-emotes"] if args.no_emotes else []), *(["--public"] if args.public else []))
     spec = generated_spec(packs())
     GENERATED.parent.mkdir(parents=True, exist_ok=True)
     GENERATED.write_text(json.dumps(spec, indent=1) + "\n", encoding="utf-8", newline="\n")
@@ -541,7 +542,8 @@ def main():
     p = sub.add_parser("skin"); p.add_argument("action", choices=["export", "check", "apply"]); p.add_argument("name")
     p = sub.add_parser("sounds"); p.add_argument("action", choices=["export", "setup"]); p.add_argument("name")
     p = sub.add_parser("model"); p.add_argument("action", choices=["check"]); p.add_argument("name")
-    p = sub.add_parser("build"); p.add_argument("--write", action="store_true")
+    p = sub.add_parser("build"); p.add_argument("--write", action="store_true"); p.add_argument("--no-emotes", action="store_true")
+    p.add_argument("--public", action="store_true", help="release pool: no third-party clips")
     sub.add_parser("migrate")
     args = parser.parse_args()
     {"list": cmd_list, "new": cmd_new, "fields": cmd_fields, "check": cmd_check, "skin": cmd_skin, "sounds": cmd_sounds, "model": cmd_model, "build": cmd_build, "migrate": cmd_migrate}[args.command](args)

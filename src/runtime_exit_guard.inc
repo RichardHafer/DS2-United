@@ -24,6 +24,13 @@ constexpr uint32_t kHandler = 0x2DEC0, kMsgLoadComplete = 0x1C488A8;
 // (thunk 0x004014FB) without looking at the state.
 constexpr uint32_t kMsgSetLoaded = 0x1C4D3A0, kLoadCheckpoint = 11, kSetManager = 0x1C1C0BC, kSetUnloadCount = 0xC8;
 constexpr uint32_t kRunning = 16, kNoState = 0xFFFFFFFFu;
+// File requests [0x0205B880]: list at +0x4C, request id +0xAC, status +0xB0, path inline at +0x08.
+// StreamManager 0x0074B41D waits on its current stream ([+0x8C], status 1) until the request
+// status reads -103 (gone from the list). A failed open stays listed with an error (28.11.,
+// pdlc1_ch01_mng.str with the Severed DAT not mounted: -102), so that load and every one queued
+// behind it wait for good, with the load queue never empty.
+constexpr uint32_t kRequestService = 0x1C5B880;
+constexpr int kRequestGone = -103;
 
 bool enabled = true, relaunch = true, installed = false;
 unsigned nudgeAfterMs = 1500, maxNudges = 5, relaunchAfterS = 60, frozenS = 30, checkpointNudgeMs = 8000;
@@ -53,6 +60,29 @@ bool Peek(uint32_t address, uint32_t* out) {
 bool Queues(uint32_t* loads, uint32_t* unloads) {
     uint32_t sm = 0;
     return Peek(static_cast<uint32_t>(base) + kStreamManager, &sm) && sm && Peek(sm + 0x7C, loads) && Peek(sm + 0x84, unloads);
+}
+// The stream manager's current load when its file request ended in an error.
+bool FailedHeadRequest(int* requestStatus, uint32_t* handle, char* path, size_t size) {
+    uint32_t sm = 0, head = 0, status = 0, id = 0, service = 0, request = 0;
+    if (!Peek(static_cast<uint32_t>(base) + kStreamManager, &sm) || !sm || !Peek(sm + 0x8C, &head) || !head ||
+        !Peek(head + 0x24, &status) || status != 1 || !Peek(head + 0x28, &id) || id == 0xFFFFFFFFu ||
+        !Peek(static_cast<uint32_t>(base) + kRequestService, &service) || !service || !Peek(service + 0x4C, &request))
+        return false;
+    for (unsigned n = 0; request && n < 512; ++n) {
+        uint32_t requestId = 0, raw = 0, next = 0;
+        if (!Peek(request + 0xAC, &requestId) || !Peek(request + 0xB0, &raw) || !Peek(request, &next)) return false;
+        if (requestId == id) {
+            const int value = static_cast<int>(raw);
+            if (value >= 0 || value == kRequestGone) return false;
+            *requestStatus = value;
+            Peek(head + 0x1C, handle);
+            if (!Read(request + 0x08, path, size - 1)) std::snprintf(path, size, "?");
+            path[size - 1] = 0;
+            return true;
+        }
+        request = next;
+    }
+    return false;
 }
 
 // Game-thread events go through a small ring; the worker writes them.
@@ -200,6 +230,31 @@ void LogCheckpointWait() {
     }
     Event("checkpoint wait: %zu streams (status 0:%u 1:%u 2:%u 3:%u 4:%u 5:%u other:%u), zone set %08X unload list %u, not loaded:%s", states.entries.size(),
           byStatus[0], byStatus[1], byStatus[2], byStatus[3], byStatus[4], byStatus[5], other, zone, unloads, names[0] ? names : " none");
+    // The zone set loads one member at a time (Set +0x188 load pending handles, count +0x240; +0x99C
+    // queued): a pending stream already at status 3 with its ALL_DISPATCHED posted (+0x68 bit 31)
+    // was loaded by somebody else first, and the set waits for it forever. The nudge frees the level
+    // manager, not the set: every member queued behind stays out.
+    if (!zone) return;
+    uint32_t queued = 0, pending = 0;
+    Read(zone + 0x99C, &queued, 4);
+    Read(zone + 0x240, &pending, 4);
+    char stuck[260] = "";
+    size_t at = 0;
+    for (uint32_t i = 0; i < pending && i < 4 && at < sizeof(stuck) - 90; ++i) {
+        uint32_t handle = 0, dispatched = 0, status = 0xFFFFFFFFu;
+        Read(zone + 0x188 + i * 4, &handle, 4);
+        char name[64] = "?";
+        for (const auto& st : states.entries) {
+            if (st.handle != handle) continue;
+            status = st.status;
+            Read(st.pointer + 0x68, &dispatched, 4);
+            if (!text_packs::StreamName(st, name, sizeof(name))) name[0] = 0;
+            break;
+        }
+        at += static_cast<size_t>(std::snprintf(stuck + at, sizeof(stuck) - at, " [%08X %.40s status %d dispatched %u]", handle, name, static_cast<int>(status),
+                                                (dispatched >> 31) & 1));
+    }
+    Event("checkpoint wait: zone set queued %u, load pending %u%s%s", queued, pending, pending ? ":" : "", stuck);
 }
 // After CheckpointNudgeSeconds in LOAD_CHECKPOINT with idle queues the loading-completed message
 // goes to the level manager (twice at most); a normal checkpoint load takes under a second. The
@@ -235,7 +290,8 @@ volatile LONG relaunching = 0;
 uint32_t pollLm = 0, pollState = kNoState;
 DWORD stuckSince = 0, ticksAt = 0;
 LONG lastTicks = -1;
-bool warned = false;
+bool warned = false, failedReported = false;
+volatile LONG failedLoads = 0;
 
 bool GameInFront() {
     uint32_t window = 0;
@@ -333,25 +389,45 @@ void Poll(FILE* log) {
     const DWORD now = GetTickCount();
     uint32_t lm = 0, state = kNoState, loads = 1, unloads = 1;
     const bool read = Read(base + kLevelManager, &lm, 4) && lm && Read(lm + kLmState, &state, 4) && Queues(&loads, &unloads);
+    // c) a load whose file could not be opened: the queue never empties, so (a) alone never fires
+    int requestStatus = 0;
+    uint32_t failedHandle = 0;
+    char failedPath[96] = "";
+    const bool headFailed = read && LoadState(state) && FailedHeadRequest(&requestStatus, &failedHandle, failedPath, sizeof(failedPath));
+    if (headFailed && !failedReported) {
+        failedReported = true;
+        InterlockedIncrement(&failedLoads);
+        if (log) {
+            std::fprintf(log, "exit_guard LOAD FAILED in %s(%u): stream %08X %s, file request status %d; the game waits on it for good. "
+                              "Its data is not in any mounted DS2DAT*.DAT (a Severed save needs the Severed exe and DAT)\n",
+                         Name(state), state, failedHandle, failedPath, requestStatus);
+            std::fflush(log);
+        }
+    }
     // a) a load state that does not move while nothing streams
-    if (read && LoadState(state) && lm == pollLm && state == pollState && !loads && !unloads) {
+    if (read && LoadState(state) && lm == pollLm && state == pollState && ((!loads && !unloads) || headFailed)) {
         if (!stuckSince) stuckSince = now;
         const DWORD stuck = now - stuckSince;
         if (!warned && stuck >= relaunchAfterS * 500) {
             warned = true;
-            if (log) std::fprintf(log, "exit_guard warning: %s(%u) has not moved for %lu s with idle queues; restart at %u s\n", Name(state), state,
-                                  static_cast<unsigned long>(stuck / 1000), relaunchAfterS);
+            if (log) std::fprintf(log, "exit_guard warning: %s(%u) has not moved for %lu s with %s; restart at %u s\n", Name(state), state,
+                                  static_cast<unsigned long>(stuck / 1000), headFailed ? "a failed file request" : "idle queues", relaunchAfterS);
         }
         if (relaunchAfterS && stuck >= relaunchAfterS * 1000) {
-            char reason[160];
-            std::snprintf(reason, sizeof(reason), "level manager %s(%u) did not move for %lu s with idle stream queues", Name(state), state,
-                          static_cast<unsigned long>(stuck / 1000));
+            char reason[200];
+            if (headFailed)
+                std::snprintf(reason, sizeof(reason), "level manager %s(%u) waited %lu s on %s, which could not be opened (status %d)", Name(state),
+                              state, static_cast<unsigned long>(stuck / 1000), failedPath, requestStatus);
+            else
+                std::snprintf(reason, sizeof(reason), "level manager %s(%u) did not move for %lu s with idle stream queues", Name(state), state,
+                              static_cast<unsigned long>(stuck / 1000));
             Relaunch(log, reason);
             return;
         }
     } else {
         stuckSince = 0;
         warned = false;
+        if (!headFailed) failedReported = false;
         pollLm = lm;
         pollState = state;
     }
@@ -396,15 +472,15 @@ void WriteDiagnostics(FILE* log) {
     const LONG sum = InterlockedCompareExchange(&transitions, 0, 0) + InterlockedCompareExchange(&nudges, 0, 0) * 1000 +
                      InterlockedCompareExchange(&checkpointNudges, 0, 0) * 3 + InterlockedCompareExchange(&checkpointAdvanced, 0, 0) * 5 +
                      InterlockedCompareExchange(&badCode, 0, 0) * 7 + InterlockedCompareExchange(&nudgeFaults, 0, 0) * 13 +
-                     InterlockedCompareExchange(&ringDropped, 0, 0) * 17;
+                     InterlockedCompareExchange(&ringDropped, 0, 0) * 17 + InterlockedCompareExchange(&failedLoads, 0, 0) * 19;
     if (sum == last) return;
     last = sum;
     std::fprintf(log, "exit_guard summary ticks=%ld transitions=%ld nudges=%ld advanced=%ld checkpoint_nudges=%ld checkpoint_advanced=%ld faults=%ld bad_code=%ld "
-                      "audits=%ld dropped_lines=%ld\n",
+                      "audits=%ld dropped_lines=%ld failed_loads=%ld\n",
                  InterlockedCompareExchange(&ticks, 0, 0), InterlockedCompareExchange(&transitions, 0, 0), InterlockedCompareExchange(&nudges, 0, 0),
                  InterlockedCompareExchange(&nudgesAdvanced, 0, 0), InterlockedCompareExchange(&checkpointNudges, 0, 0),
                  InterlockedCompareExchange(&checkpointAdvanced, 0, 0), InterlockedCompareExchange(&nudgeFaults, 0, 0),
                  InterlockedCompareExchange(&badCode, 0, 0), InterlockedCompareExchange(&audits, 0, 0),
-                 InterlockedCompareExchange(&ringDropped, 0, 0));
+                 InterlockedCompareExchange(&ringDropped, 0, 0), InterlockedCompareExchange(&failedLoads, 0, 0));
 }
 }  // namespace exit_guard
