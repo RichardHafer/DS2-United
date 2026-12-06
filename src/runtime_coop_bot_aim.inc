@@ -45,24 +45,26 @@ volatile LONG botCalls = 0, otherCalls = 0, relays = 0, foreignChains = 0, turns
 // Written by a stub right before it jumps to Dispatch (game thread only).
 uint32_t stubEsi = 0, stubEbx = 0, stubSite = 0;
 
-bool OwnedBy(unsigned site, uint32_t aim, uint32_t bot) {
+// esi and ebx as they were at the call site.
+bool OwnedBy(unsigned site, uint32_t aim, uint32_t bot, uint32_t esi, uint32_t ebx) {
     uint32_t value = 0;
     switch (kSites[site].owner) {
     case Owner::CameraTarget:
-        return stubEsi && Read(stubEsi + 0x7C, &value, 4) && value == bot + 0x10;
+        return esi && Read(esi + 0x7C, &value, 4) && value == bot + 0x10;
     case Owner::EsiOwner:
-        return stubEsi && Read(stubEsi + 0x50, &value, 4) && value == bot;
+        return esi && Read(esi + 0x50, &value, 4) && value == bot;
     case Owner::EbxOwner:
-        return stubEbx && Read(stubEbx + 0x50, &value, 4) && value == bot;
+        return ebx && Read(ebx + 0x50, &value, 4) && value == bot;
     case Owner::AimData:
         return Read(bot + 0x6A0, &value, 4) && value && aim >= value && aim < value + 0x160;
     }
     return false;
 }
-bool OwnsBot(unsigned site, uint32_t aim) {
-    for (uint32_t bot : botEntities) if (bot && OwnedBy(site, aim, bot)) return true;
+bool OwnsBot(unsigned site, uint32_t aim, uint32_t esi, uint32_t ebx) {
+    for (uint32_t bot : botEntities) if (bot && OwnedBy(site, aim, bot, esi, ebx)) return true;
     return false;
 }
+bool ownCall = false;   // Dispatch or TurnRaw is calling UpdateAim itself
 
 using UpdateAim = void(__thiscall*)(void*, uint32_t, uint32_t, uint32_t, uint32_t);
 void __fastcall Dispatch(void* aim, void*, uint32_t pitch, uint32_t yaw, uint32_t roll, uint32_t type) {
@@ -72,7 +74,7 @@ void __fastcall Dispatch(void* aim, void*, uint32_t pitch, uint32_t yaw, uint32_
         static unsigned lines = 0;
         if (lines < 100 && (lastAttempt[site] != mirror::scenechain::attempt || lastOwner[site] != mirror::scenechain::owner)) {
             const uint32_t player = LocalCampaignPlayer();
-            if (player && OwnedBy(site, reinterpret_cast<uint32_t>(aim), player)) {
+            if (player && OwnedBy(site, reinterpret_cast<uint32_t>(aim), player, stubEsi, stubEbx)) {
                 lastAttempt[site] = mirror::scenechain::attempt;
                 lastOwner[site] = mirror::scenechain::owner;
                 ++lines;
@@ -82,12 +84,12 @@ void __fastcall Dispatch(void* aim, void*, uint32_t pitch, uint32_t yaw, uint32_
         }
     }
     uintptr_t target = chained[site];
-    if (OwnsBot(site, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(aim)))) {
+    if (OwnsBot(site, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(aim)), stubEsi, stubEbx)) {
         InterlockedIncrement(&botCalls);
         target = base + kUpdateAimRva;
         pitch = 0;   // the bot's look comes from Turn(), never from a mouse
         yaw = 0;
-    } else if (!focusrate::GameSees()) {
+    } else if (!focusrate::GameSeesLook()) {
         // another window has the focus, or a panel holds the mouse: the loader's raw mouse look would turn this copy
         InterlockedIncrement(&otherCalls);
         InterlockedIncrement(&focusrate::aimMuted);
@@ -98,23 +100,84 @@ void __fastcall Dispatch(void* aim, void*, uint32_t pitch, uint32_t yaw, uint32_
         InterlockedIncrement(&otherCalls);
     }
     if (!target) target = base + kUpdateAimRva;
+    ownCall = true;
     reinterpret_cast<UpdateAim>(target)(aim, pitch, yaw, roll, type);
+    ownCall = false;
+}
+
+// MarkerPatch 3.2 hooks the seven sites with safetyhook mid hooks: a jmp into its stub,
+// which writes the raw mouse into the pushed deltas for every Player, then a trampoline
+// that makes the original call and jumps back to site+5. Our call stubs cannot go in
+// front of that (sites=0/7 since 16.11.), so the bot's calls are caught at UpdateAim's
+// entry instead. A return address outside the image that holds "jmp site+5" is one of
+// those trampolines; esi and ebx are still the call site's there.
+safetyhook::InlineHook entryHook;
+bool entryHooked = false;
+uint32_t entryEsi = 0, entryEbx = 0;
+volatile LONG entryBotCalls = 0, entryOtherCalls = 0, entryMuted = 0, entryUnknown = 0;
+int TrampolineSite(uintptr_t ret) {
+    unsigned char jmp[5]{};
+    if (!Read(ret, jmp, sizeof(jmp)) || jmp[0] != 0xE9) return -1;
+    int32_t rel = 0;
+    std::memcpy(&rel, jmp + 1, 4);
+    const uintptr_t back = ret + 5 + rel;
+    for (unsigned i = 0; i < kSiteCount; ++i)
+        if (back == base + kSites[i].rva + 5) return static_cast<int>(i);
+    return -1;
+}
+void __fastcall EntryDispatch(void* aim, void*, uint32_t pitch, uint32_t yaw, uint32_t roll, uint32_t type) {
+    const uintptr_t ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+    if (!ownCall && (ret < base || ret >= imageEnd)) {
+        const int site = TrampolineSite(ret);
+        if (site < 0) {
+            InterlockedIncrement(&entryUnknown);
+        } else if (OwnsBot(static_cast<unsigned>(site), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(aim)), entryEsi, entryEbx)) {
+            InterlockedIncrement(&entryBotCalls);
+            pitch = 0;   // the bot's look comes from Turn(), never from a mouse
+            yaw = 0;
+        } else if (!focusrate::GameSeesLook() && kSites[site].owner != Owner::AimData) {
+            // a panel or another window has the mouse; the special states pass absolute angles and stay as they are
+            InterlockedIncrement(&entryMuted);
+            InterlockedIncrement(&focusrate::aimMuted);
+            pitch = 0;
+            yaw = 0;
+        } else {
+            InterlockedIncrement(&entryOtherCalls);
+        }
+    }
+    entryHook.thiscall<void>(aim, pitch, yaw, roll, type);
+}
+__declspec(naked) void EntryStub() {
+    __asm { mov entryEsi, esi }
+    __asm { mov entryEbx, ebx }
+    __asm { jmp EntryDispatch }
 }
 
 // Turns one aim data block of the bot by these deltas (radians, pitch positive
 // looks down), the way the camera does: SOURCE_RELATIVE. Game thread only.
 __declspec(noinline) bool TurnRaw(uint32_t block, float pitch, float yaw) {
+    bool ok = true;
+    ownCall = true;
     __try {
         reinterpret_cast<void(__thiscall*)(void*, float, float, float, uint32_t)>(base + kUpdateAimRva)(
             reinterpret_cast<void*>(static_cast<uintptr_t>(block)), pitch, yaw, 0.0f, 0u);
-        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        ok = false;
     }
+    ownCall = false;
+    return ok;
 }
+volatile LONG turnsRejected = 0;
 bool Turn(uint32_t entity, uint32_t blockOffset, float pitch, float yaw) {
     uint32_t adc = 0;
     if (!enabled || !entity || !Read(entity + 0x6A0, &adc, 4) || !adc) return false;
+    // A NaN would stay in the aim data for good (every turn is relative), and the aim pose
+    // bends the spine, arms and gun from it.
+    if (!std::isfinite(pitch) || !std::isfinite(yaw) || std::fabs(pitch) > 1.0f || std::fabs(yaw) > 1.0f) {
+        if (InterlockedIncrement(&turnsRejected) <= 5)
+            gate::Event("bot_aim: turn of %08X refused (block +%X, pitch %f, yaw %f)", entity, blockOffset, pitch, yaw);
+        return false;
+    }
     if (!TurnRaw(adc + blockOffset, pitch, yaw)) {
         if (InterlockedIncrement(&turnFaults) <= 5) gate::Event("bot_aim: turning the bot's aim data faulted (block +%X)", blockOffset);
         return false;
@@ -260,7 +323,10 @@ unsigned Refresh(FILE* log) {
         const bool foreign = current < base || current >= imageEnd;
         if (std::memcmp(code, kSites[i].before, 8) != 0 || code[8] != 0xE8 || (current != original && !foreign)) {
             refused[i] = true;
-            if (log) std::fprintf(log, "bot_aim %s at %08X unexpected (call byte %02X, target %08X); left alone\n", kSites[i].name,
+            if (log && code[8] == 0xE9 && foreign)
+                std::fprintf(log, "bot_aim %s at %08X: another mod's mid hook (jmp %08X); the bot's calls are caught at UpdateAim's entry (%s)\n",
+                             kSites[i].name, static_cast<unsigned>(site), static_cast<unsigned>(current), entryHooked ? "hooked" : "NOT hooked");
+            else if (log) std::fprintf(log, "bot_aim %s at %08X unexpected (call byte %02X, target %08X); left alone\n", kSites[i].name,
                                   static_cast<unsigned>(site), code[8], static_cast<unsigned>(current));
             else gate::Event("bot_aim: %s at %08X changed into something unexpected; left alone", kSites[i].name, static_cast<unsigned>(site));
             continue;
@@ -301,6 +367,8 @@ bool Install(FILE* log, bool wanted) {
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS32*>(base + dos->e_lfanew);
     imageEnd = static_cast<uint32_t>(base + nt->OptionalHeader.SizeOfImage);
+    entryHooked = hook_site::Install(log, "bot_aim AimingData::UpdateAim entry", base + kUpdateAimRva, kUpdateAim, sizeof(kUpdateAim),
+                                     reinterpret_cast<void*>(EntryStub), entryHook);
     // cmp byte [ebx+194h],0 / movss xmm2,[ebx+7Ch]: FloatLook right behind its prologue
     static const unsigned char kFloatBody[] = {0x80, 0xBB, 0x94, 0x01, 0x00, 0x00, 0x00, 0xF3, 0x0F, 0x10, 0x53, 0x7C};
     unsigned char body[sizeof(kFloatBody)]{};
@@ -313,8 +381,8 @@ bool Install(FILE* log, bool wanted) {
     }
     const unsigned carried = Refresh(log);
     enabled = true;
-    std::fprintf(log, "bot_aim sites=%u/%u foreign_hooks=%ld zero_g_look=%d (the bot's camera and aim take pad 14, everyone else keeps the mouse fix)\n",
-                 carried, kSiteCount, foreignChains, floatLaid ? 1 : 0);
+    std::fprintf(log, "bot_aim sites=%u/%u foreign_hooks=%ld entry_hook=%d zero_g_look=%d (the bot's camera and aim take pad 14, everyone else keeps the mouse fix)\n",
+                 carried, kSiteCount, foreignChains, entryHooked ? 1 : 0, floatLaid ? 1 : 0);
     return true;
 }
 
@@ -328,14 +396,15 @@ void Tick(DWORD now) {
 void WriteDiagnostics(FILE* log) {
     if (!enabled) return;
     static LONG last = -1;
-    const LONG n = botCalls + relays + turns / 64 + turnFaults + floatBotCalls / 16 + floatRelays;
+    const LONG n = botCalls + relays + turns / 64 + turnFaults + turnsRejected + floatBotCalls / 16 + floatRelays + entryBotCalls / 16 + entryMuted + entryUnknown;
     if (n == last) return;
     last = n;
     unsigned carried = 0, refusedCount = 0;
     for (unsigned i = 0; i < kSiteCount; ++i) { carried += laid[i] ? 1u : 0u; refusedCount += refused[i] ? 1u : 0u; }
-    std::fprintf(log, "bot_aim sites=%u refused=%u foreign_hooks=%ld relays=%ld bot_calls=%ld other_calls=%ld turns=%ld turn_faults=%ld "
-                      "zero_g_look=%d refused=%d relays=%ld bot_calls=%ld other_calls=%ld steered=%ld\n",
-                 carried, refusedCount, foreignChains, relays, botCalls, otherCalls, turns, turnFaults, floatLaid ? 1 : 0, floatRefused ? 1 : 0,
-                 floatRelays, floatBotCalls, floatOtherCalls, floatSteered);
+    std::fprintf(log, "bot_aim sites=%u refused=%u foreign_hooks=%ld relays=%ld bot_calls=%ld other_calls=%ld turns=%ld turn_faults=%ld turns_refused=%ld "
+                      "zero_g_look=%d refused=%d relays=%ld bot_calls=%ld other_calls=%ld steered=%ld | entry_hook=%d bot_calls=%ld other_calls=%ld "
+                      "muted=%ld unknown_callers=%ld\n",
+                 carried, refusedCount, foreignChains, relays, botCalls, otherCalls, turns, turnFaults, turnsRejected, floatLaid ? 1 : 0, floatRefused ? 1 : 0,
+                 floatRelays, floatBotCalls, floatOtherCalls, floatSteered, entryHooked ? 1 : 0, entryBotCalls, entryOtherCalls, entryMuted, entryUnknown);
 }
 }  // namespace bot_aim

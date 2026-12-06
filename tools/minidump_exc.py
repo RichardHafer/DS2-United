@@ -1,4 +1,5 @@
 import struct, sys, mmap
+from minidump_memory import memory_ranges, read_memory
 p = sys.argv[1]
 f = open(p, "rb"); m = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
 sig, ver, nstreams, diroff = struct.unpack_from("<4sIII", m, 0)
@@ -20,28 +21,9 @@ def owner(a):
     for b, s, nm in mods:
         if b <= a < b + s: return "%s+%X" % (nm, a - b)
     return None
-# memory64 (9) for reading
-mem = []
-if 9 in streams:
-    off, sz = streams[9][0]
-    n, base = struct.unpack_from("<QQ", m, off)
-    pos = base
-    for i in range(n):
-        a, s = struct.unpack_from("<QQ", m, off + 16 + 16 * i)
-        mem.append((a, s, pos)); pos += s
+mem = memory_ranges(m, streams)
 def rd(a, n):
-    for b, s, fo in mem:
-        if b <= a and a + n <= b + s: return m[fo + (a - b): fo + (a - b) + n]
-    # stitch across adjacent ranges (large reads of .text)
-    out = bytearray(); cur = a
-    while cur < a + n:
-        hit = None
-        for b, s, fo in mem:
-            if b <= cur < b + s: hit = (b, s, fo); break
-        if not hit: return None
-        b, s, fo = hit; take = min(a + n - cur, b + s - cur)
-        out += m[fo + (cur - b): fo + (cur - b) + take]; cur += take
-    return bytes(out)
+    return read_memory(m, mem, a, n)
 # exception (6)
 off, sz = streams[6][0]
 tid, _, code, flags, rec, addr = struct.unpack_from("<IIIIQQ", m, off)

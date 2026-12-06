@@ -56,6 +56,7 @@ inline bool Contains(const std::string& s, const char* part) { return s.find(par
 
 // Settings that belong to one machine or one player (lower case section and key).
 inline bool Personal(const std::string& section, const std::string& key) {
+    if (section == "masterserver") return true;
     static const char* const kSections[] = {"debugmenu", "debug", "trace", "vlog", "loadout"};
     for (const char* s : kSections) if (section == s) return true;
     static const char* const kKeys[][2] = {

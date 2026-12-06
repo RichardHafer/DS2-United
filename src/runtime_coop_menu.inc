@@ -95,13 +95,13 @@ volatile LONG survivalRefusals = 0, survivalWarnings = 0;
 // The picked map in the picked mode: can the director play it? (13.10.: with survival,
 // the pool or the master switch off, the map loaded empty without a word.) A refusal
 // keeps the picker open, the overlay says why and what fixes it.
-bool LaunchAllowed(const char* map) {
+bool LaunchAllowed(const char* map, bool finalCheck = false) {
     const bool arena = coop_arena::IsArenaName(map);
     const LONG picked = InterlockedCompareExchange(&gamemode::mode, 0, 0);
     const int mode = arena ? arena::ModeForName(map, static_cast<int>(picked)) : static_cast<int>(picked);
     if (arena && mode != picked) mpmap::Event("menu: %s has no data for mode %ld: it plays mode %d", map, picked, mode);
     char why[240], fix[200];
-    const int ready = lobby::SurvivalCheck(map, mode, why, fix);
+    const int ready = mode == 4 && finalCheck && !lobby::VersusTeamsReady(why, fix) ? 0 : lobby::SurvivalCheck(map, mode, why, fix);
     const int index = coop_mpmap::MapIndex(map);
     const char* label = index >= 0 ? coop_mpmap::MapLabel(index) : map;
     mpmap::Event("menu: survival check for %s (mode %d): %s%s%s", map, mode,
@@ -674,6 +674,7 @@ void Tick(DWORD now) {
     if (installed && now - lastTextPass >= 500) { lastTextPass = now; notice::ApplyOverrides(); }
     if (!installed || !InterlockedCompareExchange(&launchPending, 0, 0)) return;
     InterlockedExchange(&launchPending, 0);
+    if ((InterlockedCompareExchange(&gamemode::mode, 0, 0) == 4 || master_admission::ProtectedHost()) && !LaunchAllowed(pendingMap, true)) return;
     const bool isArena = coop_arena::IsArenaName(pendingMap);
     // a joiner without this map's archive (the Outbreak maps need DS2DAT12.DAT) would drop out at the launch
     const uint8_t lacking = isArena ? 0 : lobby::MissingFor(coop_mpmap::MapIndex(pendingMap));

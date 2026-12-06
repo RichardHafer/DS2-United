@@ -20,6 +20,7 @@
 //     answer from the roster in a Versus visit.
 //   - DGM+0xF2, the local team, follows the roster in a Versus visit.
 namespace loadout { bool FrontendXp(uint64_t id, uint32_t* xp); }   // runtime_coop_loadout.inc: the character setup's level
+#include "coop_profile_retry.h"
 namespace mpnative {
 namespace mp = coop_mpnative;
 bool enabled = false;
@@ -35,14 +36,48 @@ void LoadProfile() {
     profile.weapon = static_cast<uint8_t>(GetPrivateProfileIntA("Profile", "Weapon", 0, profilePath.c_str()));
     profile.skin = static_cast<uint8_t>(GetPrivateProfileIntA("Profile", "Suit", 0, profilePath.c_str()));
 }
-void SaveProfile() {
+coop_profile_retry::Queue<> profileWrites;
+std::mutex profileWriteLock;
+DWORD profileRetryAt = 0;
+volatile LONG profileDeferred = 0, profileRetried = 0, profileRejected = 0;
+bool WriteProfileValue(const char* section, const char* key, const char* value) {
+    std::lock_guard<std::mutex> guard(profileWriteLock);
+    const auto result = profileWrites.Store(section, key, value, [](const char* s, const char* k, const char* v) {
+        return !profilePath.empty() && coop_profile_store::WriteValue(profilePath, s, k, v);
+    });
+    if (result == coop_profile_retry::Result::Saved) return true;
+    const bool queued = result == coop_profile_retry::Result::Queued;
+    const LONG count = InterlockedIncrement(queued ? &profileDeferred : &profileRejected);
+    if (count <= 12) gate::Event("profile metadata write %s: section=%s key=%s", queued ? "queued for retry" : "REJECTED (retry capacity or value size)",
+                               section ? section : "", key ? key : "");
+    return false;
+}
+void PollProfileWrites(DWORD now) {
+    if (now - profileRetryAt < 1000) return;
+    profileRetryAt = now;
+    std::lock_guard<std::mutex> guard(profileWriteLock);
+    if (profilePath.empty()) return;
+    const size_t saved = profileWrites.Drain(4, [](const char* s, const char* k, const char* v) {
+        return coop_profile_store::WriteValue(profilePath, s, k, v);
+    });
+    if (saved) {
+        InterlockedExchangeAdd(&profileRetried, static_cast<LONG>(saved));
+        gate::Event("profile metadata retry: saved=%u pending=%u", static_cast<unsigned>(saved), static_cast<unsigned>(profileWrites.Count()));
+    }
+}
+bool SaveProfile() {
     char text[16];
-    std::snprintf(text, sizeof(text), "%u", profile.xp);
-    WritePrivateProfileStringA("Profile", "XP", text, profilePath.c_str());
     std::snprintf(text, sizeof(text), "%u", profile.weapon);
-    WritePrivateProfileStringA("Profile", "Weapon", text, profilePath.c_str());
+    bool ok = WriteProfileValue("Profile", "Weapon", text);
     std::snprintf(text, sizeof(text), "%u", profile.skin);
-    WritePrivateProfileStringA("Profile", "Suit", text, profilePath.c_str());
+    return WriteProfileValue("Profile", "Suit", text) && ok;
+}
+coop_profile_store::AwardResult AwardMatchXp(uint64_t matchId, uint32_t earned) {
+    uint32_t next = profile.xp;
+    const auto result = coop_profile_store::Award(profilePath, matchId, earned, next);
+    if (result == coop_profile_store::AwardResult::Applied || result == coop_profile_store::AwardResult::AlreadyApplied) profile.xp = next;
+    else gate::Event("profile award failed: match=%016llX amount=%u result=%u", matchId, earned, static_cast<unsigned>(result));
+    return result;
 }
 
 // --- the roster ---
@@ -107,12 +142,12 @@ int HumanSideHumans() {
 }
 
 // From the side channel's receive loop (any thread of it). True when it was ours.
-bool OnBytes(const void* data, int size) {
+bool OnBytes(const void* data, int size, const coop_peers::Peer& source, bool hostEndpoint) {
     if (size != static_cast<int>(sizeof(mp::Packet))) return false;
     mp::Packet p{};
     std::memcpy(&p, data, sizeof(p));
     if (p.magic != mp::kMagic) return false;
-    if (p.version != mp::kVersion || !KnownPeerToken(p.token) || p.count > mp::kMaxPlayers) { InterlockedIncrement(&refused); return true; }
+    if (!mp::ValidPacket(p, source.token, source.machine, hostEndpoint, IsHost())) { InterlockedIncrement(&refused); return true; }
     AcquireSRWLockExclusive(&lock);
     if (p.kind == mp::kOwn && IsHost() && p.count == 1) {
         bool changed = false;
@@ -121,6 +156,11 @@ bool OnBytes(const void* data, int size) {
         if (changed) ++roster.serial;
         InterlockedIncrement(&ownIn);
     } else if (p.kind == mp::kRoster && !IsHost()) {
+        if (hostToken == p.token && p.serial != roster.serial && !coop_peers::NewerSerial(p.serial, roster.serial)) {
+            ReleaseSRWLockExclusive(&lock);
+            InterlockedIncrement(&refused);
+            return true;
+        }
         if (p.serial != roster.serial || p.round != roundNo) {
             roster = mp::Roster{};
             for (unsigned i = 0; i < p.count; ++i) {
@@ -193,6 +233,7 @@ void PollGhostStart(DWORD now, bool visit) {
 // Game thread, from Poll.
 bool InVersus() { return enabled && InterlockedCompareExchange(&gamemode::mode, 0, 0) == gamemode::Versus; }
 void Tick(DWORD now) {
+    PollProfileWrites(now);
     if (!enabled) return;
     const bool versus = InVersus();
     const bool visit = versus && mpmap::InVisit();
@@ -378,6 +419,8 @@ void Install(FILE* log, const std::string& ini) {
                  profile.skin, hasOk ? "in" : "MISSING", getOk ? "in" : "MISSING", teamOk ? "in" : enabled ? "MISSING" : "off", countOk ? "in" : enabled ? "MISSING" : "off");
 }
 void WriteDiagnostics(FILE* log) {
+    std::fprintf(log, "profile metadata deferred=%ld retried=%ld rejected=%ld\n", InterlockedCompareExchange(&profileDeferred, 0, 0),
+                 InterlockedCompareExchange(&profileRetried, 0, 0), InterlockedCompareExchange(&profileRejected, 0, 0));
     static LONG last = -1;
     const LONG sum = InterlockedCompareExchange(&ownIn, 0, 0) / 5 + InterlockedCompareExchange(&rosterIn, 0, 0) / 5 + InterlockedCompareExchange(&teamChanges, 0, 0) * 3 +
                      InterlockedCompareExchange(&statAsks, 0, 0) + InterlockedCompareExchange(&teamAsks, 0, 0) + InterlockedCompareExchange(&countAsks, 0, 0) +

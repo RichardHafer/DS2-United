@@ -53,7 +53,8 @@ struct DoorRun {
     unsigned locks = 0, holds = 0, unlocks = 0;
     bool wrongLogged = false, closeLogged = false;
     int rule = -1, tableRule = 0;   // coop_arena::DoorState
-    DWORD heldAt = 0;
+    DWORD heldAt = 0, shutAt = 0;
+    unsigned shuts = 0;
     uint32_t guid[4]{};   // marked doors only: whose run this is
     unsigned pass = 0;    // the door pass that last met it, 0 free
     uint32_t navSeen = ~0u;   // held doors: state, previous, links cut, obstacle live, as last logged
@@ -426,6 +427,35 @@ __declspec(noinline) bool CallOpen(uint32_t door) {
         return false;
     }
 }
+// Door::TransitionToState(6), closing, the same way: a locked door the arena start found open.
+__declspec(noinline) bool CallShut(uint32_t door) {
+    __try {
+        void* self = reinterpret_cast<void*>(static_cast<uintptr_t>(door));
+        if (worldcalls::doorHook) worldcalls::doorHook.thiscall<void>(self, worldcalls::kDoorClosing);
+        else reinterpret_cast<void(__thiscall*)(void*, uint32_t)>(base + worldcalls::kDoorTransitionRva)(self, worldcalls::kDoorClosing);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&doorFaults);
+        return false;
+    }
+}
+// Somebody (a player or a bot) within `reach` of the door: it is not shut on him.
+bool PlayerByDoor(uint32_t door, float reach) {
+    float at[3]{};
+    uint32_t pm = 0, slots = 0, capacity = 0;
+    if (!Read(door + kDoorPos, at, sizeof(at)) || !Read(base + necro::kPlayerManager, &pm, 4) || !pm || !Read(pm + 4, &slots, 4) || !slots ||
+        !Read(pm + 8, &capacity, 4) || capacity > 8)
+        return true;
+    for (uint32_t i = 0; i < capacity; ++i) {
+        uint32_t bp = 0;
+        float p[3]{};
+        if (!Read(slots + 4 * i, &bp, 4) || bp < 0x10000 + necro::kBasePlayer || !Read(bp - necro::kBasePlayer + mpmap::kPlayerPos, p, sizeof(p))) continue;
+        const float dx = p[0] - at[0], dy = p[1] - at[1], dz = p[2] - at[2];
+        if (dx * dx + dz * dz < reach * reach && std::fabs(dy) < 3.0f) return true;
+    }
+    return false;
+}
+volatile LONG doorShuts = 0;
 // A held door and the nav graph. Its own open entry (4 -> 5) reconnects its links and calls
 // UnblockGraph (verified 20.10. in dumps 25016 and 13176 and live in ch03 and ch10); this only
 // catches a held door that stands at 5/5 for two passes with BlockGraph's NavPower obstacle still
@@ -523,6 +553,19 @@ void ApplyDoor(const uint32_t* guid, int rule, const char* why, DoorRun& r, unsi
         r.rule = rule;
     }
     if (rule == coop_arena::kDoorLocked) {
+        // 28.11. (mining hall): one of the four locked doors stood open. The lock flag alone does
+        // not move a door, and the checkpoint can load one open; it is shut once nobody is in it.
+        if (isLocked && (doorState == worldcalls::kDoorOpen || doorState == worldcalls::kDoorOpening) && now - r.shutAt >= 2000 && r.shuts < 5 &&
+            !PlayerByDoor(door, 2.5f)) {
+            r.shutAt = now ? now : 1;
+            ++r.shuts;
+            const bool called = CallShut(door);
+            uint32_t after = 0;
+            Read(door + kDoorState, &after, 4);
+            InterlockedIncrement(&doorShuts);
+            mpmap::Event("arena door %08X-%08X locked but open (state %u): shut, now state %u%s", guid[0], guid[1], doorState, after,
+                         !called ? " (FAULTED)" : after == doorState ? " (UNCHANGED)" : "");
+        }
         if (isLocked) { ++locked; return; }
         if (!CallSetIsLocked(fn, door, true)) {
             mpmap::Event("arena door %08X-%08X: SetIsLocked FAULTED", guid[0], guid[1]);
@@ -911,6 +954,11 @@ void RoomPass(const Arena& a, DWORD now) {
 constexpr DWORD kStartWaitMs = 4000;
 volatile LONG startPlacements = 0, startPlaceFailures = 0, startRandom = 0, startBesidePartner = 0, startWaits = 0;
 uint32_t startChecked = 0, startWanted = 0;
+// the start's fall guard (FallGuard below)
+bool fallGuardOn = true;
+int fallMoves = 0;
+DWORD fallAt = 0;
+volatile LONG fallBacks = 0;
 DWORD startPlacedAt = 0, startWantedAt = 0, startPickedAt = 0;
 int startTarget = -1;
 char startWhy[96] = "";
@@ -1051,20 +1099,45 @@ void PlaceAtStart(const Arena& a, uint32_t local, DWORD now) {
     std::memcpy(startSpot, spot, sizeof(startSpot));
     startPlacedAt = now;
     startChecked = placed > 0 ? local : 0;
+    fallMoves = 0;
+    fallAt = 0;
     if (curtainUp) curtainLiftAt = now + 1500;   // the kit's suit streams in meanwhile
     mpmap::Event("arena %s start: Isaac %08X (machine %u) from (%.2f %.2f %.2f) onto spot %d of %u (%.2f %.2f %.2f), %s, rooms loaded after %lu ms, %lu ms after he "
                  "appeared, facing (%.2f %.2f): %s", a.name, local, machineIndex, was[0], was[1], was[2], pick + 1, a.spotCount, spot[0], spot[1], spot[2], startWhy,
                  static_cast<unsigned long>(now - startPickedAt), static_cast<unsigned long>(now - startWantedAt), matrix[8], matrix[10],
                  placed == 2 ? "entity+cmc" : placed == 1 ? "entity only (no cmc found)" : "FAULT");
 }
+// [Arena] StartFallGuard, from Vandal's (SmurgBurglar) fork: arena_ch08 placed Isaac on his spot
+// before its floor collision was in, and he fell through. For 15 s after the start, a drop of more
+// than 1.5 m under the spot puts him back on it (every 0.3 s, 40 times at most).
+void FallGuard(uint32_t local, DWORD now) {
+    if (!fallGuardOn || !startChecked || startChecked != local || now - startPlacedAt > 15000 || now - fallAt < 300 || fallMoves >= 40) return;
+    float at[3]{};
+    if (!Read(local + mpmap::kPlayerPos, at, sizeof(at)) || !(at[1] < startSpot[1] - 1.5f)) return;
+    alignas(16) float matrix[16]{};
+    if (!Read(local + 0xD0, matrix, sizeof(matrix))) return;
+    matrix[12] = startSpot[0];
+    matrix[13] = startSpot[1] + 0.2f;
+    matrix[14] = startSpot[2];
+    matrix[15] = 1.0f;
+    const int placed = mpmap::PlaceRaw(local, matrix);
+    fallAt = now;
+    ++fallMoves;
+    InterlockedIncrement(&fallBacks);
+    if (curtainUp) curtainLiftAt = now + 1500;
+    if (fallMoves <= 10 || fallMoves == 40)
+        mpmap::Event("arena fall guard: Isaac %08X fell to %.2f (spot %.2f) %lu ms after the start: back on the spot (%d): %s", local, at[1], startSpot[1],
+                     static_cast<unsigned long>(now - startPlacedAt), fallMoves, placed == 2 ? "entity+cmc" : placed == 1 ? "entity only" : "FAULT");
+}
 void CheckStart(uint32_t local, DWORD now) {
-    if (!startChecked || now - startPlacedAt < 3000) return;
+    FallGuard(local, now);
+    if (!startChecked || now - startPlacedAt < 15000) return;
     float at[3]{};
     const bool read = startChecked == local && Read(local + mpmap::kPlayerPos, at, sizeof(at));
     const float dx = at[0] - startSpot[0], dy = at[1] - startSpot[1], dz = at[2] - startSpot[2];
     if (!read) mpmap::Event("arena start check: Isaac %08X is gone or no longer the local Isaac", startChecked);
-    else mpmap::Event("arena start check: Isaac %08X now at (%.2f %.2f %.2f), %.1f m from his start spot 3 s after the placement", local, at[0], at[1], at[2],
-                      std::sqrt(dx * dx + dy * dy + dz * dz));
+    else mpmap::Event("arena start check: Isaac %08X now at (%.2f %.2f %.2f), %.1f m from his start spot 15 s after the placement (fall guard moves %d)", local, at[0], at[1], at[2],
+                      std::sqrt(dx * dx + dy * dy + dz * dz), fallMoves);
     startChecked = 0;
 }
 
@@ -1309,6 +1382,8 @@ NativeResult NativeArrival(const Arena& a, uint32_t local, DWORD now) {
     std::memcpy(startSpot, nativeSpotPos, sizeof(startSpot));
     startPlacedAt = now;
     startChecked = local;
+    fallMoves = 0;
+    fallAt = 0;
     startWanted = 0;
     startTarget = -1;
     const int set = coop_arena::SetForPoint(a, nativeSpotPos);
@@ -1563,6 +1638,7 @@ int Spots(float* out, int max) {
 
 void Install(FILE* log, const std::string& ini) {
     enabled = GetPrivateProfileIntA("Arena", "Arenas", 1, ini.c_str()) != 0;
+    fallGuardOn = GetPrivateProfileIntA("Arena", "StartFallGuard", 1, ini.c_str()) != 0;
     modesOn = GetPrivateProfileIntA("Arena", "Modes", 1, ini.c_str()) != 0;
     outfit = GetPrivateProfileIntA("Arena", "Kit", 1, ini.c_str()) != 0;
     startCurtain = GetPrivateProfileIntA("Arena", "StartCurtain", 1, ini.c_str()) != 0;

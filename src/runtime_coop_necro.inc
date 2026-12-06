@@ -22,6 +22,7 @@
 // Everything below is the body of NecroPlayer::Spawn (0x010A5650) done by hand,
 // because the native one only knows how to place a necro at a vent.
 #include "generated_mp_autospawn_block.h"
+namespace zonetest { void OnStreamUpdate(uint32_t manager); void Drop(uint32_t manager, uint32_t sim); }   // runtime_coop_zonetest.inc
 namespace necro {
 bool enabled = false, registerNet = true, wantPool = true, spawnSettings = true;
 int key = VK_F11, type = 0;
@@ -125,6 +126,10 @@ constexpr uint32_t kStreamUnload = 0x2C1E0;
 safetyhook::MidHook leaperUpdateHook;
 volatile LONG leaperRecordWanted = 0, leaperRecordCancel = 0, leaperUpdateServed = 0, leaperUpdateCancelled = 0;
 void OnLeaperStreamUpdate(SafetyHookContext& ctx) {
+    {
+        uint32_t m = 0;
+        if (Read(base + kStreamManager, &m, 4) && m && m == ctx.ecx) zonetest::OnStreamUpdate(m);   // the DS1 zone test asks here too
+    }
     const bool wanted = InterlockedCompareExchange(&leaperRecordWanted, 0, 0) != 0;
     const bool cancel = InterlockedCompareExchange(&leaperRecordCancel, 0, 0) != 0;
     if (!wanted && !cancel) return;
@@ -396,7 +401,7 @@ uint32_t FindCmc(uint32_t entity);
 void ApplyPlayerCollision(uint32_t entity);
 extern uint32_t isaacCollisionMode;
 constexpr uint32_t kCmcModeOffset = 0x224;
-volatile LONG transforms = 0, reverts = 0, settingsSpawned = 0, lastError = 0;
+volatile LONG transforms = 0, reverts = 0, settingsSpawned = 0, lastError = 0, zoneSetWaits = 0;
 // Where a caught fault happened: the step Transform was in and the faulting address.
 volatile LONG stage = 0;
 uint32_t faultAddress = 0;
@@ -644,6 +649,7 @@ void PollPool() {
     }
     if (!inLevel) return;
     if (poolMode == 2 && !poolDemanded && !suitDemand) return;
+    if (!ZoneSetIdle()) { InterlockedIncrement(&zoneSetWaits); return; }   // no load of ours while a stream set loads (ZoneSetIdle)
     if (!poolHandle) {
         uint32_t tocs = 0;
         // inLevel above says the level is up (the Outbreak maps have only 5 or 6 TOCs); 31 = no TOC slot left
@@ -782,6 +788,7 @@ unsigned DropOurStreams(bool destroyEntities) {
     uint32_t manager = 0, sim = 0;
     const bool same = Read(base + kStreamManager, &manager, 4) && manager && manager == poolManager;
     if (destroyEntities) Read(base + kSimManager, &sim, 4);
+    zonetest::Drop(manager, sim);
     uint32_t* handles[] = {&leaperRecordHandle, &leaperModelHandle, &extraModelHandle[0], &extraModelHandle[1],
                            &extraModelHandle[2], &extraModelHandle[3], &modelHandle, &poolHandle};
     unsigned dropped = 0;
@@ -5868,11 +5875,11 @@ void WriteDiagnostics(FILE* log) {
         // so a missing "loaded" line proves nothing. These two cannot be lost.
         uint32_t reportManager = 0, reportTocs = 0;
         if (Read(base + kStreamManager, &reportManager, 4) && reportManager) Read(reportManager + 0x130, &reportTocs, 4);
-        std::fprintf(log, "necro pool_mode=%d demanded=%d ready_peers=%08X demands=%ld pool_sent=%ld pool_received=%ld wait_timeouts=%ld poll_faults=%ld vent_faults=%ld\n",
+        std::fprintf(log, "necro pool_mode=%d demanded=%d ready_peers=%08X demands=%ld pool_sent=%ld pool_received=%ld wait_timeouts=%ld poll_faults=%ld vent_faults=%ld zone_set_waits=%ld\n",
                      poolMode, poolDemanded ? 1 : 0, readyPeers, InterlockedCompareExchange(&poolDemands, 0, 0),
                      InterlockedCompareExchange(&poolSent, 0, 0), InterlockedCompareExchange(&poolReceived, 0, 0),
                      InterlockedCompareExchange(&poolWaitTimeouts, 0, 0), InterlockedCompareExchange(&pollFaults, 0, 0),
-                     InterlockedCompareExchange(&ventFaults, 0, 0));
+                     InterlockedCompareExchange(&ventFaults, 0, 0), InterlockedCompareExchange(&zoneSetWaits, 0, 0));
         std::fprintf(log, "necro pool=%d model=%d leaper_stream=%d leaper_record=%d tentacles_skipped=%ld spitter_aim_skipped=%ld tentacles_passed=%ld tentacle_owner_model=%08lX tentacle_owner_type=%ld spawn_type_repairs=%ld restart_resets=%ld fall_rescues=%ld grab_hits_blocked=%ld tocs=%u/32 handle=%08X settings=%08X necro=%08X parked=%08X proxy=%08X transforms=%ld reverts=%ld blocked=%ld error=%ld\n",
                      poolStatus, modelStatus, leaperModelStatus, leaperRecordStatus, InterlockedCompareExchange(&tentaclesSkipped, 0, 0), InterlockedCompareExchange(&spitterAimSkipped, 0, 0), InterlockedCompareExchange(&tentaclesPassed, 0, 0), InterlockedCompareExchange(&tentacleOwnerModel, 0, 0), InterlockedCompareExchange(&tentacleOwnerType, 0, 0), InterlockedCompareExchange(&spawnTypeRepairs, 0, 0), InterlockedCompareExchange(&restartResets, 0, 0), InterlockedCompareExchange(&fallRescues, 0, 0), InterlockedCompareExchange(&grabHitsBlocked, 0, 0), reportTocs, poolHandle, settings, necroEntity, parkedPlayer, necroProxy,
                      InterlockedCompareExchange(&transforms, 0, 0), InterlockedCompareExchange(&reverts, 0, 0),

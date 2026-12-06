@@ -274,12 +274,136 @@ __declspec(noinline) bool ResolvesSafe(uint32_t manager, const uint32_t* guid) {
 // death screen (0x1E, [Respawn] HideDeathScreen); the respawn puts him back anyway.
 bool hideDeathScreen = true;
 volatile LONG dropsKept = 0, deathScreensHidden = 0;
+// The objective item he carries still has to go when 0x20 is swallowed. 0x20's case in PlayerDeathSM
+// (0x008A169D) runs Inventory::DropItemsOnDeath 0x00DBF7F0 on Player+0xBD0 and +0xC6C (items with
+// +0x314 bit 4, vtable +0x1F0 Drop(0)) and then KeyItemCoordinator::LocalPlayerDied 0x00DD7A30 on
+// [0x02021458]. In a real MP game that drops a KeyItem at the body: its ctor (0x00DD77C0) puts it in
+// inventory 3 (+0x308 = 3, Player+0xC6C) and sets bit 4 only in an MP game. On our visits the
+// coordinator is never created (online hosting only) and bit 4 is missing, so the item stayed in the
+// dead body's inventory and went with the body (29.11.: seven deaths, no_coordinator=7, dropped=0).
+// So every KeyItem (vtable 0x01B4EAC0) is dropped here through its own Drop (0x00DD79A0, thiscall,
+// ret 4), which takes it out of the inventory and lays it at the owner's feet (Item::Drop 0x00DCF290,
+// SP branch: owner +0x100). The guns and the rest stay with him as before.
+constexpr uint32_t kKeyItemVtableRva = 0x174EAC0, kKeyCoordinatorRva = 0x1C21458, kLocalPlayerDiedRva = 0x9D7A30;
+constexpr uint32_t kKeyItemDropRva = 0x9D79A0, kItemDropSlot = 0x1F0, kItemFlags314 = 0x314, kItemOwnerRef = 0x240, kItemInventory = 0x308;
+constexpr uint32_t kItemPos = 0xC0, kItemGuid = 0x24;
+bool dropObjectiveItems = true;
+volatile LONG keyCoordinatorCalls = 0, keyCoordinatorMissing = 0, keyItemsDropped = 0, keyFaults = 0, keyItemsSeen = 0, keyDropRefused = 0,
+              keyDropStuck = 0, keyDeaths = 0, keyDeathsEmpty = 0, keyDropOff = 0;
+unsigned keyLines = 0;
+bool IsKeyItem(uint32_t item) {
+    uint32_t vtable = 0;
+    return item && Read(item, &vtable, 4) && vtable == base + kKeyItemVtableRva;
+}
+// The slot must still be the retail KeyItem::Drop: mov eax,[esp+4] / push esi / push eax / mov esi,ecx / call
+bool KeyDropVerified(uint32_t fn) {
+    static int verified = -1;
+    if (fn != base + kKeyItemDropRva) return false;
+    if (verified < 0) {
+        static const unsigned char kHead[] = {0x8B, 0x44, 0x24, 0x04, 0x56, 0x50, 0x8B, 0xF1, 0xE8};
+        unsigned char head[sizeof(kHead)]{};
+        verified = Read(fn, head, sizeof(head)) && std::memcmp(head, kHead, sizeof(kHead)) == 0 ? 1 : 0;
+    }
+    return verified == 1;
+}
+bool ItemStillIn(uint32_t player, uint32_t offset, uint32_t item) {
+    uint32_t entries = 0, size = 0;
+    if (!Read(player + offset + 4, &entries, 4) || !entries || !Read(player + offset + 8, &size, 4) || size > 64) return false;
+    for (uint32_t i = 0; i < size; ++i) {
+        uint32_t ref = 0;
+        if (Read(entries + i * 0xC + 4, &ref, 4) && ref == item + 0x10) return true;
+    }
+    return false;
+}
+// Bounded: a line per carried item and death, the first 48 deaths in full.
+template<class... A> void KeyLine(const char* format, A... args) {
+    if (keyLines >= 160) return;
+    ++keyLines;
+    gate::Event(format, args...);
+}
+__declspec(noinline) unsigned DropKeyItemsIn(uint32_t player, uint32_t offset, const float* feet) {
+    unsigned dropped = 0;
+    for (unsigned pass = 0; pass < 16; ++pass) {
+        uint32_t entries = 0, size = 0, item = 0;
+        if (!Read(player + offset + 4, &entries, 4) || !entries || !Read(player + offset + 8, &size, 4) || size > 64) break;
+        uint32_t bits = 0, vtable = 0, fn = 0, index = 0, guid[4]{};
+        for (uint32_t i = 0; i < size && !item; ++i) {
+            uint32_t ref = 0;
+            if (!Read(entries + i * 0xC + 4, &ref, 4) || ref < 0x10010 || !IsKeyItem(ref - 0x10)) continue;
+            const uint32_t candidate = ref - 0x10;
+            Read(candidate + kItemFlags314, &bits, 4);
+            if (!coop_respawn::DropAtDeath(true, bits, false)) continue;
+            item = candidate;
+        }
+        if (!item) break;
+        InterlockedIncrement(&keyItemsSeen);
+        Read(item + kItemGuid, guid, 16);
+        Read(item + kItemInventory, &index, 4);
+        if (!Read(item, &vtable, 4) || !Read(vtable + kItemDropSlot, &fn, 4) || !KeyDropVerified(fn)) {
+            InterlockedIncrement(&keyDropRefused);
+            KeyLine("respawn: objective item %08X %08X-%08X-%08X-%08X in inventory +%03X NOT dropped: Drop slot %08X is not the retail KeyItem::Drop %08X",
+                    item, guid[0], guid[1], guid[2], guid[3], offset, fn, base + kKeyItemDropRva);
+            break;
+        }
+        reinterpret_cast<void(__thiscall*)(void*, int)>(fn)(reinterpret_cast<void*>(static_cast<uintptr_t>(item)), 0);
+        uint32_t owner = 0;
+        float at[3]{};
+        Read(item + kItemOwnerRef, &owner, 4);
+        Read(item + kItemPos, at, sizeof(at));
+        const bool stuck = ItemStillIn(player, offset, item);
+        if (stuck) InterlockedIncrement(&keyDropStuck);
+        else { InterlockedIncrement(&keyItemsDropped); ++dropped; }
+        KeyLine("respawn: objective item %08X %08X-%08X-%08X-%08X (inventory +%03X index %u, flags314 %08X) %s at (%.2f %.2f %.2f), Isaac at (%.2f %.2f %.2f), owner ref now %08X",
+                item, guid[0], guid[1], guid[2], guid[3], offset, index, bits, stuck ? "STILL IN THE INVENTORY after Drop" : "dropped",
+                at[0], at[1], at[2], feet[0], feet[1], feet[2], owner);
+        if (stuck) break;   // the walk would only find it again
+    }
+    return dropped;
+}
+__declspec(noinline) void DropKeyItems(uint32_t player) {
+    // a death in the DS1 level crashed natively in the KeyItem code (0x00DCDD5C); stay out of it there
+    if (ds1level::inOurLevel) return;
+    // once per death: the coordinator would ask the host twice
+    static uint32_t lastPlayer = 0;
+    static DWORD lastAt = 0;
+    if (player == lastPlayer && GetTickCount() - lastAt < 3000) return;
+    lastPlayer = player;
+    lastAt = GetTickCount();
+    InterlockedIncrement(&keyDeaths);
+    uint32_t coordinator = 0;
+    unsigned dropped = 0;
+    const LONG seenBefore = InterlockedCompareExchange(&keyItemsSeen, 0, 0);
+    float feet[3]{};
+    Read(player + kItemPos, feet, sizeof(feet));
+    __try {
+        if (Read(base + kKeyCoordinatorRva, &coordinator, 4) && coordinator) {
+            reinterpret_cast<void(__thiscall*)(void*)>(base + kLocalPlayerDiedRva)(reinterpret_cast<void*>(static_cast<uintptr_t>(coordinator)));
+            InterlockedIncrement(&keyCoordinatorCalls);
+        } else {
+            InterlockedIncrement(&keyCoordinatorMissing);
+        }
+        if (!dropObjectiveItems) {
+            InterlockedIncrement(&keyDropOff);
+        } else {
+            for (uint32_t index = 0; index < coop_respawn::kInventoryCount; ++index) dropped += DropKeyItemsIn(player, coop_respawn::InventoryOffset(index), feet);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&keyFaults);
+        KeyLine("respawn: objective item drop of Isaac %08X FAULTED (coordinator %08X, %u dropped before)", player, coordinator, dropped);
+    }
+    const LONG seen = InterlockedCompareExchange(&keyItemsSeen, 0, 0) - seenBefore;
+    if (!seen) InterlockedIncrement(&keyDeathsEmpty);
+    KeyLine("respawn: death of Isaac %08X at (%.2f %.2f %.2f): %ld objective item(s) carried, %u dropped by us%s; key item coordinator %08X%s", player, feet[0], feet[1],
+            feet[2], seen, dropped, dropObjectiveItems ? "" : " ([Respawn] DropObjectiveItems=0)", coordinator,
+            coordinator ? ", told of the death" : " (none here, as outside online hosting)");
+}
 bool SwallowDeathMessage(uint32_t owner, uint32_t message) {
     if (!enabled || OffForVersus() || (message != 0x20 && message != 0x1E) || (message == 0x1E && !hideDeathScreen)) return false;
     if (!owner || owner != LocalCampaignPlayer() || IsBotEntity(owner) || !OnRespawnMap()) return false;
     InterlockedIncrement(message == 0x20 ? &dropsKept : &deathScreensHidden);
+    if (message == 0x20) DropKeyItems(owner);
     gate::Event("respawn: death state message %02X of Isaac %08X swallowed (%s)", message, owner,
-                message == 0x20 ? "his items stay with him" : "no red death screen");
+                message == 0x20 ? "his items stay with him, objective items not" : "no red death screen");
     return true;
 }
 // For the checkpoint module: a death screen's restart while Isaac lives is not wanted here.
@@ -312,6 +436,7 @@ unsigned ReadStacks(uint32_t player, Stack* out, unsigned cap) {
         Stack s{};
         if (!Read(entries + i * bot::kInventoryEntry + 4, &ref, 4) || ref < 0x10010) continue;
         const uint32_t item = ref - 0x10;
+        if (IsKeyItem(item)) continue;   // dropped at the death, not handed to the new body
         if (!Read(item + 0xC, &attrs, 4) || !attrs || !Read(attrs + bot::kItemSharedGuid, s.guid, 16) || !Read(item + bot::kItemAmount, &s.amount, 4)) continue;
         if (!(s.guid[0] | s.guid[1] | s.guid[2] | s.guid[3]) || !s.amount || s.amount > 100000) continue;
         out[n++] = s;
@@ -528,6 +653,126 @@ bool ArmRespawn(uint32_t player, float* matrix, uint32_t& pointObject, int& poin
     std::memcpy(matrix, m, sizeof(m));
     return true;
 }
+// --- the light left where the body lay ---
+// A respawn deletes the old Player and, through ChangeToUniform(null), its helmet prop. Their
+// effects are only stopped (TFXSequencer::Stop 0x006D8060: flag 0x200000, handle cut loose),
+// and a stopped light has no particles to run out, so it stayed at the corpse until the map
+// reloaded (user, 30.11.; a known DS2 bug, the same leak as the glows after the dances).
+// Bodies on their way out get their effects killed instead (TFXSequencer::Kill 0x006D8020, what
+// VFXHandle::Kill 0x0069DF90 calls): every handle still in the body or the helmet right before
+// RespawnPlayer, and every Stop on a handle inside them from the death until a few seconds after.
+namespace corpsefx {
+constexpr uint32_t kSeqStopRva = 0x2D8060, kSeqKillRva = 0x2D8020, kHandleKillRva = 0x29DF90;
+constexpr uint32_t kPlayerBytes = 0x17C0;   // Xbox PDB Player 0x17E0, the PC fields here sit 0x20 lower
+constexpr uint32_t kHelmetBytes = 0x400, kHelmetPtr = 0x168C;
+constexpr DWORD kKeepMs = 5000;
+struct Range { volatile uint32_t lo, hi; volatile DWORD until; };   // until 0: open until released
+Range ranges[8]{};
+bool on = true;
+safetyhook::InlineHook stopHook;
+volatile LONG stopsKilled = 0, stopsPassed = 0, handlesKilled = 0, scans = 0, scanFaults = 0, condemned = 0, rangesFull = 0, lines = 0;
+bool Inside(uint32_t a) {
+    const DWORD now = GetTickCount();
+    for (const Range& r : ranges)
+        if (r.lo && a >= r.lo && a < r.hi && (!r.until || static_cast<LONG>(r.until - now) > 0)) return true;
+    return false;
+}
+void Condemn(uint32_t lo, uint32_t bytes, DWORD forMs = 0) {
+    if (!on || !lo) return;
+    const DWORD now = GetTickCount();
+    for (Range& r : ranges)
+        if (r.lo == lo) { r.until = forMs ? now + forMs : 0; return; }
+    for (Range& r : ranges)
+        if (!r.lo || (r.until && static_cast<LONG>(r.until - now) <= 0)) {
+            r.lo = 0;
+            r.hi = lo + bytes;
+            r.until = forMs ? now + forMs : 0;
+            r.lo = lo;
+            InterlockedIncrement(&condemned);
+            return;
+        }
+    InterlockedIncrement(&rangesFull);
+}
+void ReleaseSoon(uint32_t lo) {
+    for (Range& r : ranges)
+        if (r.lo == lo && !r.until) r.until = GetTickCount() + kKeepMs;
+}
+uint32_t HelmetOf(uint32_t player) {
+    uint32_t held = 0, vtable = 0;
+    if (!player || !Read(player + kHelmetPtr, &held, 4) || held <= 0x10010) return 0;
+    held -= 0x10;
+    return Read(held, &vtable, 4) && vtable >= base + gate::kRdataLo && vtable < base + gate::kRdataHi ? held : 0;
+}
+// forMs 0: until ReleaseBody
+void CondemnBody(uint32_t player, DWORD forMs = 0) {
+    Condemn(player, kPlayerBytes, forMs);
+    Condemn(HelmetOf(player), kHelmetBytes, forMs);
+}
+void ReleaseBody(uint32_t player, uint32_t helmet) {
+    ReleaseSoon(player);
+    if (helmet) ReleaseSoon(helmet);
+}
+void __fastcall OnSeqStop(void* seq, void*) {
+    uint32_t handle = 0;
+    if (on && Read(reinterpret_cast<uintptr_t>(seq) + 8, &handle, 4) && handle && Inside(handle)) {
+        InterlockedIncrement(&stopsKilled);
+        reinterpret_cast<void(__thiscall*)(void*)>(base + kSeqKillRva)(seq);
+        return;
+    }
+    InterlockedIncrement(&stopsPassed);
+    stopHook.thiscall<void>(seq);
+}
+// Every slot whose sequencer points back at it is a live VFXHandle of this object.
+int KillHandlesIn(uint32_t lo, uint32_t bytes) {
+    if (!on || !lo) return 0;
+    int killed = 0;
+    for (uint32_t slot = lo; slot + 4 <= lo + bytes; slot += 4) {
+        uint32_t seq = 0, back = 0;
+        if (!Read(slot, &seq, 4) || seq < 0x10000 || (seq & 3) || !Read(seq + 8, &back, 4) || back != slot) continue;
+        __try {
+            reinterpret_cast<void(__thiscall*)(void*)>(base + kHandleKillRva)(reinterpret_cast<void*>(static_cast<uintptr_t>(slot)));
+            ++killed;
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            InterlockedIncrement(&scanFaults);
+        }
+    }
+    InterlockedExchangeAdd(&handlesKilled, killed);
+    return killed;
+}
+void BeforeRespawn(uint32_t player, uint32_t& helmetOut) {
+    helmetOut = HelmetOf(player);
+    if (!on || !stopHook) return;
+    CondemnBody(player);
+    InterlockedIncrement(&scans);
+    const int body = KillHandlesIn(player, kPlayerBytes), helmet = KillHandlesIn(helmetOut, kHelmetBytes);
+    if (InterlockedIncrement(&lines) <= 8)
+        gate::Event("respawn: effects killed on the old body %08X: %d in the body, %d in the helmet %08X", player, body, helmet, helmetOut);
+}
+void Install(FILE* log, const std::string& ini) {
+    on = GetPrivateProfileIntA("Respawn", "KillCorpseEffects", 1, ini.c_str()) != 0;
+    unsigned char kill[10]{};
+    const bool killOk = Read(base + kSeqKillRva, kill, 10) && kill[0] == 0x56 && kill[1] == 0x8B && kill[2] == 0xF1 && kill[3] == 0x81 && kill[4] == 0x66 && kill[5] == 0x0C;
+    unsigned char handleKill[6]{};
+    const bool handleOk = Read(base + kHandleKillRva, handleKill, 6) && std::memcmp(handleKill, "\x8B\x09\x85\xC9\x74\x05", 6) == 0;
+    if (on && killOk && handleOk) {
+        // push esi / mov esi,ecx / or dword ptr [esi+0Ch],200000h
+        static const unsigned char kStop[] = {0x56, 0x8B, 0xF1, 0x81, 0x4E, 0x0C, 0x00, 0x00, 0x20, 0x00};
+        if (!hook_site::Install(log, "respawn TFXSequencer::Stop (corpse effects)", base + kSeqStopRva, kStop, sizeof(kStop), reinterpret_cast<void*>(OnSeqStop), stopHook))
+            on = false;
+    } else if (on) {
+        on = false;
+    }
+    std::fprintf(log, "respawn corpse effects: %s (kill %s, handle kill %s)\n", on ? "killed on the way out" : "left to the game ([Respawn] KillCorpseEffects=0 or a check failed)",
+                 killOk ? "ok" : "MISMATCH", handleOk ? "ok" : "MISMATCH");
+}
+void WriteDiagnostics(FILE* log) {
+    std::fprintf(log, "respawn corpse effects: bodies marked=%ld full=%ld | stops turned into kills=%ld passed=%ld | scans=%ld handles killed=%ld faults=%ld\n",
+                 InterlockedCompareExchange(&condemned, 0, 0), InterlockedCompareExchange(&rangesFull, 0, 0), InterlockedCompareExchange(&stopsKilled, 0, 0),
+                 InterlockedCompareExchange(&stopsPassed, 0, 0), InterlockedCompareExchange(&scans, 0, 0), InterlockedCompareExchange(&handlesKilled, 0, 0),
+                 InterlockedCompareExchange(&scanFaults, 0, 0));
+}
+}  // namespace corpsefx
+
 // Player::RespawnPlayer, cdecl(player), plain ret: traced.
 void __cdecl OnRespawnPlayer(uint32_t player) {
     const uint32_t before = LocalSlotZeroEntity();
@@ -547,7 +792,10 @@ void __cdecl OnRespawnPlayer(uint32_t player) {
             birth = suit && coop_uniform::ArmBirth(suit, "a respawn");
         }
     }
+    uint32_t oldHelmet = 0;
+    corpsefx::BeforeRespawn(player, oldHelmet);
     respawnHook.ccall<void>(player);
+    corpsefx::ReleaseBody(player, oldHelmet);
     const uint32_t placedBody = pointArmed ? lifecycle::DisarmPlacement() : 0;
     if (birth) coop_uniform::DisarmBirth(true);
     const uint32_t after = LocalSlotZeroEntity();
@@ -887,6 +1135,7 @@ void Tick(DWORD now) {
         if (dyingPlayer != local) {
             dyingPlayer = local;
             dyingAt = now;
+            corpsefx::CondemnBody(local, 30000);   // the death turns the helmet lights off with Stop
             std::snprintf(deathTitle, sizeof(deathTitle), "YOU DIED");
             bannerAt = 0;
             gate::Event("respawn: Isaac %08X has no health left: countdown from now (alive snapshot guns=%X stacks=%u credits=%d)", local, alive.guns,
@@ -1020,10 +1269,12 @@ void Install(FILE* log, const std::string& ini) {
     useMpBranch = GetPrivateProfileIntA("Respawn", "UseMpBranch", 1, ini.c_str()) != 0;
     restoreLoadout = GetPrivateProfileIntA("Respawn", "RestoreLoadout", 1, ini.c_str()) != 0;
     hideDeathScreen = GetPrivateProfileIntA("Respawn", "HideDeathScreen", 1, ini.c_str()) != 0;
+    dropObjectiveItems = GetPrivateProfileIntA("Respawn", "DropObjectiveItems", 1, ini.c_str()) != 0;
     if (!enabled) { std::fprintf(log, "respawn off ([Respawn] Enabled=0)\n"); return; }
     // the countdown banner needs the overlay, which otherwise only the shop installs
     if (!overlay::ready) overlay::Install(log, ini);
     enabled = InstallHooks(log);
+    if (enabled) corpsefx::Install(log, ini);
     std::fprintf(log, "respawn %s: lives=%d delay_ms=%lu mp_branch=%d restore_loadout=%d respawn_player=%d link_msg=%d remove_listener=%d process_death_hook=%d\n",
                  enabled ? "installed" : "NOT installed", livesPerRun, static_cast<unsigned long>(delayMs), useMpBranch ? 1 : 0, restoreLoadout ? 1 : 0,
                  respawnOk ? 1 : 0, linkOk ? 1 : 0, removeOk ? 1 : 0, deathHook ? 1 : 0);
@@ -1057,11 +1308,17 @@ bool InstallHooks(FILE* log) {
     hooksOk = respawnOk && linkOk && removeOk && static_cast<bool>(deathHook) && static_cast<bool>(respawnHook);
     std::fprintf(log, "respawn hooks %s: respawn_player=%d link_msg=%d remove_listener=%d process_death_hook=%d death_sm=%d\n", hooksOk ? "ready" : "MISSING",
                  respawnOk ? 1 : 0, linkOk ? 1 : 0, removeOk ? 1 : 0, deathHook ? 1 : 0, bot::deathSmHook ? 1 : 0);
+    uint32_t slot = 0;
+    const bool slotOk = Read(base + kKeyItemVtableRva + kItemDropSlot, &slot, 4) && KeyDropVerified(slot);
+    std::fprintf(log, "respawn objective items: drop_at_death=%d ([Respawn] DropObjectiveItems), KeyItem vtable %08X Drop slot %08X %s, inventories +%03X..+%03X\n",
+                 dropObjectiveItems ? 1 : 0, base + kKeyItemVtableRva, slot, slotOk ? "verified" : "MISMATCH (items stay in the body)",
+                 coop_respawn::InventoryOffset(0), coop_respawn::InventoryOffset(coop_respawn::kInventoryCount - 1));
     return hooksOk;
 }
 void WriteDiagnostics(FILE* log) {
     lifecycle::WriteDiagnostics(log);
     if (!enabled) return;
+    corpsefx::WriteDiagnostics(log);
     std::fprintf(log, "respawn lifecycle placed_by_init=%ld born_dressed=%ld restart_holds=%ld survival_from_host=%ld\n", InterlockedCompareExchange(&placedByInit, 0, 0),
                  InterlockedCompareExchange(&bornDressed, 0, 0), InterlockedCompareExchange(&restartHolds, 0, 0), InterlockedCompareExchange(&survivalFromHost, 0, 0));
     const coop_respawn::Others o = OthersNow(GetTickCount());
@@ -1080,8 +1337,14 @@ void WriteDiagnostics(FILE* log) {
                  InterlockedCompareExchange(&refusedGuid, 0, 0), InterlockedCompareExchange(&triggers, 0, 0), InterlockedCompareExchange(&respawned, 0, 0),
                  InterlockedCompareExchange(&fallbacks, 0, 0), InterlockedCompareExchange(&listenersRemoved, 0, 0), InterlockedCompareExchange(&gaveUp, 0, 0),
                  InterlockedCompareExchange(&nativeFallbacks, 0, 0), InterlockedCompareExchange(&epoch, 0, 0));
-    std::fprintf(log, "respawn death_messages drops_kept=%ld death_screens_hidden=%ld hook=%d\n", InterlockedCompareExchange(&dropsKept, 0, 0),
-                 InterlockedCompareExchange(&deathScreensHidden, 0, 0), bot::deathSmHook ? 1 : 0);
+    std::fprintf(log, "respawn death_messages drops_kept=%ld death_screens_hidden=%ld hook=%d | key items coordinator_told=%ld no_coordinator=%ld dropped=%ld faults=%ld\n",
+                 InterlockedCompareExchange(&dropsKept, 0, 0), InterlockedCompareExchange(&deathScreensHidden, 0, 0), bot::deathSmHook ? 1 : 0,
+                 InterlockedCompareExchange(&keyCoordinatorCalls, 0, 0), InterlockedCompareExchange(&keyCoordinatorMissing, 0, 0),
+                 InterlockedCompareExchange(&keyItemsDropped, 0, 0), InterlockedCompareExchange(&keyFaults, 0, 0));
+    std::fprintf(log, "respawn objective items deaths=%ld empty_handed=%ld carried=%ld dropped=%ld refused=%ld stuck=%ld switched_off=%ld lines=%u\n",
+                 InterlockedCompareExchange(&keyDeaths, 0, 0), InterlockedCompareExchange(&keyDeathsEmpty, 0, 0), InterlockedCompareExchange(&keyItemsSeen, 0, 0),
+                 InterlockedCompareExchange(&keyItemsDropped, 0, 0), InterlockedCompareExchange(&keyDropRefused, 0, 0), InterlockedCompareExchange(&keyDropStuck, 0, 0),
+                 InterlockedCompareExchange(&keyDropOff, 0, 0), keyLines);
     std::fprintf(log, "respawn restored guns=%ld stacks=%ld credits=%ld failures=%ld death_screen_restarts_refused=%ld\n",
                  InterlockedCompareExchange(&restoredGuns, 0, 0), InterlockedCompareExchange(&restoredStacks, 0, 0),
                  InterlockedCompareExchange(&restoredCredits, 0, 0), InterlockedCompareExchange(&restoreFailures, 0, 0),

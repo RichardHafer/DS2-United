@@ -15,9 +15,16 @@ inline bool IsMergedFile(const std::string& path) {
     return FileExists(path) && GetPrivateProfileStringA("DS2Randomizer", nullptr, "", keys, sizeof(keys), path.c_str()) > 0;
 }
 // `folder` is empty or ends with a path separator.
+inline bool HasSection(const std::string& path, const char* section) {
+    char keys[64];
+    return FileExists(path) && GetPrivateProfileStringA(section, nullptr, "", keys, sizeof(keys), path.c_str()) > 0;
+}
 inline std::string ConfigFile(const std::string& folder, const char* legacy) {
     const std::string united = folder + "DS2United.ini";
     if (IsMergedFile(united)) return united;
+    // A DS2United.ini with this half's own section wins over every older file: an old DS2Coop.ini
+    // left behind by an earlier version was read instead of a new release INI (01.12.).
+    if (_stricmp(legacy, "DS2Randomizer.ini") != 0 && HasSection(united, "Coop")) return united;
     const std::string merged = folder + "DS2Coop.ini";
     if (IsMergedFile(merged)) return merged;
     const std::string beforeRename = folder + "HaferSprawl.ini";

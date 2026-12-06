@@ -57,6 +57,8 @@ namespace lifecycle { void ArmPlacement(uint32_t player, const float* matrix, co
 namespace mpnative { bool InVersus(); }   // runtime_coop_mpnative.inc
 int PartnerPositions(float* out, int max);   // runtime_coop.inc
 namespace mpmap {
+char mapNow[128] = "";   // the level manager's map while a visit runs (game thread)
+const char* MapNow() { return mapNow; }
 bool enabled = false, ready = false, hooksIn = false, hooksTried = false;
 bool holdSaves = true, dropForeign = true, blockMpLogic = true, blockScriptSpawns = true;
 bool spawnPlayer = true, giveLoadout = true, enableModules = true, dressIfBare = true;
@@ -337,12 +339,12 @@ void __fastcall OnSetDesired(void* self, void*, const uint32_t (*guids)[4], cons
         InterlockedIncrement(&membersSeen);
         const bool skipped = coop_mpmap::NullGuid(g) || coop_mpmap::InvalidGuid(g);
         const uint32_t hash = coop_mpmap::StreamHash(g);
-        const uint32_t id = skipped ? 0 : LookupStream(hash);
+        const uint32_t id = skipped ? 0 : LookupStream(hash);   // the TOC's name pointer for it, not a stream handle
         known[i] = id != 0;
         if (!skipped && !id) { ++foreign; InterlockedIncrement(&membersForeign); }
         if (logMembers && (!known[i] || Budget(memberLines, 300)))
-            Event("  member %u %08X-%08X-%08X-%08X hash=%08X %s id=%08X status=%d%s", i, g[0], g[1], g[2], g[3], hash,
-                  skipped ? "null (engine skips)" : id ? "known" : "FOREIGN (no registered TOC knows it)", id, id ? StreamStatus(id) : -9,
+            Event("  member %u %08X-%08X-%08X-%08X hash=%08X %s name=%08X%s", i, g[0], g[1], g[2], g[3], hash,
+                  skipped ? "null (engine skips)" : id ? "known" : "FOREIGN (no registered TOC knows it)", id,
                   !skipped && !id ? (dropForeign ? " -> dropped before the loader" : " -> let through (SetDesired skips it at 0x00758D28)") : "");
     }
     if (!dropForeign || !foreign) {
@@ -2161,6 +2163,7 @@ void TickInner(DWORD now) {
         InterlockedExchange(&loopCache, static_cast<LONG>(loop));
         char map[128]{};
         MapOf(loop, map, sizeof(map));
+        std::snprintf(mapNow, sizeof(mapNow), "%s", map);
         const bool mapIsMp = coop_mpmap::IsMpMap(map);
         const coop_mpmap::Phase before = visit.phase;
         if (InterlockedExchange(&sawNotRunning, 0)) visit.Observe(0, mapIsMp, now);

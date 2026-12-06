@@ -76,6 +76,11 @@ int main() {
     assert(LifeOf(Mode::Timed) == Returning && LifeOf(Mode::Free) == Returning && LifeOf(Mode::WaitWave) == Waiting &&
            LifeOf(Mode::Down) == Waiting && LifeOf(Mode::None) == Up);
 
+    // objective items at a death
+    assert(InventoryOffset(0) == 0xBD0 && InventoryOffset(3) == 0xC6C && InventoryOffset(4) == 0);
+    assert(DropAtDeath(true, 0, false) && DropAtDeath(true, 0x10, false) && DropAtDeath(true, 0, true));
+    assert(!DropAtDeath(true, 0x10, true) && !DropAtDeath(false, 0x10, false) && !DropAtDeath(false, 0, false));
+
     std::puts("coop_respawn_rules tests passed");
     return 0;
 }

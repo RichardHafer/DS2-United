@@ -130,9 +130,9 @@ bool PlayersOnBothSides(uint32_t door) {
         if (roles::IsNecro(s, now)) continue;   // any necro role, or a spectator: no human body
         consider(runtime.pos);
     }
-    for (uint32_t bot : botEntities) {
+    for (unsigned b = 0; b < kMaxBots; ++b) {
         float at[3]{};
-        if (bot && Read(bot + placement::kPlayerPosition, at, 12)) consider(at);
+        if (botEntities[b] && !botDown[b] && Read(botEntities[b] + placement::kPlayerPosition, at, 12)) consider(at);
     }
     return anyNear && positive && negative;
 }

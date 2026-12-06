@@ -9,10 +9,29 @@
 // dials the host's game port with the machine number it was given.
 // The launch carries the host's game mode; a joiner takes it before loading.
 namespace gamemode { extern volatile LONG mode; }   // runtime_coop_gamemode.inc
-namespace mpnative { uint32_t ProfileXp(); }        // runtime_coop_mpnative.inc
+namespace mpnative { uint32_t ProfileXp(); extern unsigned humansWanted; bool WriteProfileValue(const char*, const char*, const char*); } // runtime_coop_mpnative.inc
 namespace arena { bool Start(const char* name, DWORD now); extern volatile LONG stateMirror; }   // runtime_coop_arena.inc
 namespace matchend { bool Busy(); void EndNow(); bool Reusable(); }   // runtime_coop_matchend.inc
+namespace versus {
+uint32_t ReadyCapabilities();
+int LaunchReady(const char* map, char* why, int whySize, char* fix, int fixSize);
+}
+namespace master { bool LaunchMatches(const char* map, int mode); }
+namespace master_admission {
+bool HostBytes(const void*, int, const sockaddr_in&, DWORD);
+bool JoinBytes(const void*, int, const sockaddr_in&, DWORD);
+bool HelloAllowed(const coop_lobby::Packet&, const sockaddr_in&, DWORD);
+bool WelcomeAllowed(const coop_lobby::Packet&);
+bool ProtectedJoin();
+bool ProtectedHost();
+uint32_t Held(const sockaddr_in* except = nullptr);
+void Tick(DWORD);
+void Reset();
+}
 namespace lobby {
+uint64_t versusMatchId = 0;
+uint32_t versusLaunchSerial = 0;
+uint8_t versusMembers = 0;
 // Seats for joiners: eight players at most, the host's bots included.
 unsigned JoinerSeats() {
     const unsigned bots = bot::enabled ? (bot::wantedBots < coop_lobby::kMaxMembers ? bot::wantedBots : coop_lobby::kMaxMembers) : 0;
@@ -138,7 +157,7 @@ void Send(const coop_lobby::Packet& p, uint32_t ip, uint16_t portNet) {
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = ip;
     to.sin_port = portNet;
-    if (::sendto(sock, reinterpret_cast<const char*>(&p), sizeof(p), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(p))
+    if (relay_io::Send(3, sock, reinterpret_cast<const char*>(&p), sizeof(p), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(p))
         InterlockedIncrement(&sent);
     else
         InterlockedIncrement(&sendErrors);
@@ -161,6 +180,7 @@ void Stop() {
     Close();
     role = Role::None;
     launcherJoin = false;
+    if (!fromEnvironmentRole && (!session || matchend::Reusable())) master_admission::Leave();
     stateOutReady = false;
     hostStateAt = 0;
     SetIdleStatus();
@@ -194,7 +214,7 @@ void LoadJoinRole() {
 }
 void SetJoinRole(bool necroRole) {
     joinAsNecro = necroRole;
-    if (!mpnative::profilePath.empty()) WritePrivateProfileStringA("Coop", "JoinAs", necroRole ? "necro" : "human", mpnative::profilePath.c_str());
+    if (!mpnative::profilePath.empty()) mpnative::WriteProfileValue("Coop", "JoinAs", necroRole ? "necro" : "human");
     SetIdleStatus();
     mpmap::Event("lobby: join as %s", necroRole ? "a necromorph" : "a human");
 }
@@ -208,8 +228,42 @@ void Hint(const char* why, const char* fix) {
 using SurvivalReadyFn = int(__cdecl*)(const char*, int, char*, int, char*, int);
 SurvivalReadyFn survivalReadyFn = nullptr;
 bool survivalReadyLooked = false;
+bool VersusTeamsReady(char (&why)[240], char (&fix)[200]) {
+    if (role != Role::Host) {
+        if (!network) return true;
+        std::snprintf(why, sizeof(why), "network Versus needs a negotiated lobby launch");
+        std::snprintf(fix, sizeof(fix), "host Versus through the lobby so every player receives the same match identity");
+        return false;
+    }
+    if (coop_versus_ready::BothTeams(table.Count() + 1, mpnative::humansWanted)) return true;
+    std::snprintf(why, sizeof(why), "Versus needs at least one player on each team");
+    std::snprintf(fix, sizeof(fix), "join with at least two players and set [Versus] Humans below the player count (0 splits evenly)");
+    return false;
+}
 int SurvivalCheck(const char* map, int gameMode, char (&why)[240], char (&fix)[200]) {
     why[0] = fix[0] = 0;
+    if (!master::LaunchMatches(map, gameMode)) {
+        std::snprintf(why, sizeof(why), "the launch does not match the advertised master lobby");
+        std::snprintf(fix, sizeof(fix), "keep the reserved Versus map, mode and bot count, or close and create a new lobby");
+        return 0;
+    }
+    if (gameMode == 4) {
+        if (!versus::LaunchReady(map, why, sizeof(why), fix, sizeof(fix))) return 0;
+        if (map && map[0] && coop_mpmap::MapIndex(map) < 0) {
+            std::snprintf(why, sizeof(why), "this map has no supported Versus objectives");
+            std::snprintf(fix, sizeof(fix), "choose a multiplayer map available on every PC");
+            return 0;
+        }
+        if (role == Role::Host) {
+            if (const auto* member = table.VersusUnready(GetTickCount())) {
+                const uint32_t missing = coop_versus_ready::Missing(member->versusCapabilities);
+                std::snprintf(why, sizeof(why), "machine %u cannot start Versus: %s", member->machine,
+                              missing ? coop_versus_ready::Reason(missing) : "its lobby heartbeat is stale");
+                std::snprintf(fix, sizeof(fix), "%s", missing ? coop_versus_ready::Fix(missing) : "wait for the player to reconnect before launching");
+                return 0;
+            }
+        }
+    }
     if (!survivalReadyLooked) {
         survivalReadyLooked = true;
         if (const HMODULE module = ds2coop::PartnerModule("DS2RandomizerObserver.asi"))
@@ -248,6 +302,7 @@ bool StartHost(Mode wanted = Mode::Survival) {
         Hint("this game start already joined a session as a client; each start hosts or joins once", "quit to the desktop and start the game again to host");
         return false;
     }
+    master_admission::Reset();
     mode = wanted;
     campaignArmed = false;
     wasRunning = false;
@@ -270,7 +325,7 @@ bool StartHost(Mode wanted = Mode::Survival) {
                  localPort, token, build, randomizer, coop_lobby::kMaxMembers);
     return true;
 }
-bool StartJoin(const char* address) {
+bool StartJoin(const char* address, bool preserveAdmission = false) {
     if (matchend::Busy()) matchend::EndNow();
     randomizer = RandomizerId();
     unsigned ip = 0, port = 0;
@@ -350,6 +405,7 @@ bool StartJoin(const char* address) {
         Hint("this game start already ran a co-op session; each start joins once", "quit to the desktop and start the game again");
         return false;
     }
+    if (!preserveAdmission) master_admission::Leave();
     Close();
     role = Role::None;
     if (!Open(localPort + coop_lobby::kLobbyPortOffset)) {
@@ -391,6 +447,10 @@ uint8_t MissingFor(int mapIndex) { return role == Role::Host ? table.MissingMap(
 // From the map picker, after the host's own launch was accepted.
 void HostLaunched(int mapIndex) {
     if (role != Role::Host) return;
+    if (!++versusLaunchSerial) ++versusLaunchSerial;
+    versusMatchId = (static_cast<uint64_t>(token) << 32) | versusLaunchSerial;
+    versusMembers = 1;
+    for (const auto& member : table.members) if (member.used) versusMembers |= static_cast<uint8_t>(1u << member.machine);
     coop_lobby::Packet roster;
     table.FillRoster(roster);
     ConfigureHostDials(roster.roster, coop_lobby::kMaxMembers);
@@ -398,6 +458,7 @@ void HostLaunched(int mapIndex) {
     launchedAt = GetTickCount();
     announceOver = false;
     lastSend = 0;
+    master_relay::OnLaunch(versusMatchId, versusMembers, roster.roster, coop_lobby::kMaxMembers);
     const int arenaIndex = coop_lobby::ArenaIndexOf(mapIndex);
     mpmap::Event("lobby: host launched %s (%s %d), difficulty byte %u; announcing to %u joiner(s) for 60 s",
                  arenaIndex >= 0 && arenaIndex < static_cast<int>(coop_arena::kArenaCount) ? coop_arena::kArenas[arenaIndex].name : coop_mpmap::MapName(mapIndex),
@@ -465,7 +526,7 @@ void CampaignHostTick(DWORD now) {
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = m.ip;
         to.sin_port = m.port;
-        if (::sendto(sock, reinterpret_cast<const char*>(&campaignOut), sizeof(campaignOut), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(campaignOut))
+        if (relay_io::Send(3, sock, reinterpret_cast<const char*>(&campaignOut), sizeof(campaignOut), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(campaignOut))
             InterlockedIncrement(&sent);
         else
             InterlockedIncrement(&sendErrors);
@@ -474,12 +535,13 @@ void CampaignHostTick(DWORD now) {
 }
 
 void HostTick(DWORD now) {
-    char buffer[512];
+    char buffer[1200];
     sockaddr_in from{};
     int fromLen = sizeof(from);
     for (int i = 0; i < 32; ++i) {
-        const int got = ::recvfrom(sock, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+        const int got = relay_io::Receive(3, sock, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (got <= 0) break;
+        if (master_admission::HostBytes(buffer, got, from, now)) continue;
         coop_lobby::Packet p;
         if (!coop_lobby::Parse(buffer, got, p)) {
             InterlockedIncrement(&rejected);
@@ -489,7 +551,7 @@ void HostTick(DWORD now) {
             if (other >= 0) {
                 coop_lobby::Packet refusal = coop_lobby::Make(coop_lobby::Type::Mismatch, token, ++seq, static_cast<uint16_t>(localPort), build, randomizer);
                 refusal.version = static_cast<uint8_t>(other);
-                const bool replied = bytes && ::sendto(sock, reinterpret_cast<const char*>(&refusal), bytes, 0, reinterpret_cast<sockaddr*>(&from), sizeof(from)) == bytes;
+                const bool replied = bytes && relay_io::Send(3, sock, reinterpret_cast<const char*>(&refusal), bytes, 0, reinterpret_cast<sockaddr*>(&from), sizeof(from)) == bytes;
                 if (InterlockedIncrement(&versionRefusals) <= 10)
                     mpmap::Event("lobby: a packet of lobby version %d (ours %u) from %08X:%u REFUSED: another DS2Coop build; %s", other, coop_lobby::kVersion,
                                  ntohl(from.sin_addr.s_addr), ntohs(from.sin_port), replied ? "the build refusal went back" : "no refusal it can read");
@@ -511,8 +573,9 @@ void HostTick(DWORD now) {
                          p.build, p.randomizer, build, randomizer);
             continue;
         }
+        if (!master_admission::HelloAllowed(p, from, now)) continue;
         const unsigned before = table.Count();
-        const uint32_t held = HeldMachines(now);
+        const uint32_t held = HeldMachines(now) | master_admission::Held(&from);
         const uint8_t machine = table.Admit(from.sin_addr.s_addr, from.sin_port, p.gamePort, now, JoinerSeats(), held);
         if (!machine) {
             Send(coop_lobby::Make(coop_lobby::Type::Full, token, ++seq, static_cast<uint16_t>(localPort), build, randomizer), from.sin_addr.s_addr, from.sin_port);
@@ -520,6 +583,9 @@ void HostTick(DWORD now) {
         }
         const uint8_t lackedBefore = MissingAny();
         table.NoteMaps(from.sin_addr.s_addr, from.sin_port, p.reserved);
+        if (table.NoteVersus(from.sin_addr.s_addr, from.sin_port, p.versusCapabilities) || table.Count() != before)
+            mpmap::Event("lobby: machine %u Versus capabilities %08X missing %08X", machine, p.versusCapabilities,
+                         coop_versus_ready::Missing(p.versusCapabilities));
         if (table.NoteProfile(from.sin_addr.s_addr, from.sin_port, p.profile) && table.Count() != before)
             mpmap::Event("lobby: machine %u is '%s', XP %u", machine, p.profile.name, p.profile.xp);
         if (table.Count() != before || MissingAny() != lackedBefore) LogMissingMaps(machine, p.reserved);
@@ -546,6 +612,8 @@ void HostTick(DWORD now) {
         reply.machine = machine;
         reply.map = launchedMap >= 0 ? static_cast<uint8_t>(launchedMap) : coop_lobby::kNoMap;
         reply.flags = LaunchFlags();
+        reply.versusCapabilities = versus::ReadyCapabilities();
+        reply.matchId = versusMatchId;
         reply.difficulty = difficulty::LobbyByte();
         reply.seed = HostSeed();
         reply.profile.pad = mesh::seedSync ? 1 : 0;
@@ -567,7 +635,7 @@ void HostTick(DWORD now) {
                 to.sin_family = AF_INET;
                 to.sin_addr.s_addr = m.ip;
                 to.sin_port = m.port;
-                if (::sendto(sock, reinterpret_cast<const char*>(&stateOut), sizeof(stateOut), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(stateOut))
+                if (relay_io::Send(3, sock, reinterpret_cast<const char*>(&stateOut), sizeof(stateOut), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(stateOut))
                     InterlockedIncrement(&statesSent);
                 else
                     InterlockedIncrement(&sendErrors);
@@ -602,6 +670,8 @@ void HostTick(DWORD now) {
         p.map = static_cast<uint8_t>(launchedMap);
         p.members = static_cast<uint8_t>(table.Count());
         p.flags = LaunchFlags();
+        p.versusCapabilities = versus::ReadyCapabilities();
+        p.matchId = versusMatchId;
         p.difficulty = difficulty::LobbyByte();
         p.seed = HostSeed();
         p.profile.pad = mesh::seedSync ? 1 : 0;
@@ -654,13 +724,14 @@ void JoinArena(DWORD now) {
 }
 
 void JoinTick(DWORD now) {
-    char buffer[512];
+    char buffer[1200];
     sockaddr_in from{};
     int fromLen = sizeof(from);
     for (int i = 0; i < 32; ++i) {
-        const int got = ::recvfrom(sock, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+        const int got = relay_io::Receive(3, sock, buffer, sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (got <= 0) break;
-        if (from.sin_addr.s_addr != hostIp) { InterlockedIncrement(&rejected); continue; }
+        if (from.sin_addr.s_addr != hostIp || from.sin_port != htons(static_cast<u_short>(hostGamePort + coop_lobby::kLobbyPortOffset))) { InterlockedIncrement(&rejected); continue; }
+        if (master_admission::JoinBytes(buffer, got, from, now)) continue;
         coop_lobby::StatePacket state;
         if (coop_lobby::ParseState(buffer, got, state)) {
             if (joiner.token && state.token != joiner.token) { InterlockedIncrement(&rejected); continue; }
@@ -671,6 +742,7 @@ void JoinTick(DWORD now) {
         }
         coop_lobby::CampaignPacket c;
         if (coop_lobby::ParseCampaign(buffer, got, c)) {
+            if (master_admission::ProtectedJoin()) { InterlockedIncrement(&rejected); continue; }
             InterlockedIncrement(&received);
             if (!joiner.OnCampaign(c, build, randomizer)) {
                 if (joiner.state == coop_lobby::Joiner::State::Refused) {
@@ -729,6 +801,7 @@ void JoinTick(DWORD now) {
             helloSeq[p.reserved & 7] = 0;
             if (rtt < 5000) pingMs = static_cast<uint16_t>(pingMs ? (pingMs * 3u + rtt) / 4u : (rtt ? rtt : 1u));
         }
+        if (!master_admission::WelcomeAllowed(p)) { InterlockedIncrement(&rejected); continue; }
         const auto before = joiner.state;
         const bool launch = joiner.OnPacket(p, build, randomizer);
         if (joiner.state == coop_lobby::Joiner::State::Refused) {
@@ -760,6 +833,21 @@ void JoinTick(DWORD now) {
                 return;
             }
             const char* map = coop_mpmap::MapName(joiner.map);
+            versusMatchId = joiner.matchId;
+            versusMembers = 1;
+            for (const auto& member : joiner.roster) if (member.machine > 0 && member.machine < 8) versusMembers |= static_cast<uint8_t>(1u << member.machine);
+            if (joiner.hostMode == 4) {
+                char why[240], fix[200];
+                const int ready = SurvivalCheck(map, 4, why, fix);
+                if (ready != 1 && ready != 2) {
+                    mpmap::Event("lobby: Versus launch REFUSED on this PC: %s", why);
+                    SetStatus("Versus launch refused");
+                    Hint(why, fix);
+                    Close();
+                    role = Role::None;
+                    return;
+                }
+            }
             mpmap::Event("lobby: the host launched %s; joining as machine %u, dialling the host's game port %u", map, joiner.machine, joiner.hostGamePort);
             if (!ConfigureAsClient(hostIp, joiner.hostGamePort ? joiner.hostGamePort : hostGamePort, joiner.machine, joiner.roster, coop_lobby::kMaxMembers)) {
                 SetStatus("join refused - restart the game");
@@ -787,6 +875,7 @@ void JoinTick(DWORD now) {
             difficulty::SetLaunch(joiner.hostDifficulty, "the host's lobby launch");
             AdoptLaunchSeed(joiner.hostSeed, joiner.hasHostSeed);
             const bool started = mpmap::StartVisitFromMenu(map, now);
+            if (started && joiner.hostMode == 4) master_relay::OnLaunch(versusMatchId, versusMembers, joiner.roster, coop_lobby::kMaxMembers);
             InterlockedIncrement(&joinLaunches);
             mpmap::Event("lobby: launch of %s %s", map, started ? "started" : "REFUSED (see the menu start line)");
             SetStatus("%s %s", started ? "loading" : "launch refused:", MapLabel(joiner.map));
@@ -801,6 +890,7 @@ void JoinTick(DWORD now) {
         coop_lobby::Packet hello = coop_lobby::Make(coop_lobby::Type::Hello, joiner.token, ++seq, static_cast<uint16_t>(localPort), build, randomizer);
         hello.reserved = mpmap::AvailableMask();   // the host offers only maps every joiner can load
         hello.profile = OwnProfile(joiner.machine);
+        hello.versusCapabilities = versus::ReadyCapabilities();
         helloSeq[seq & 7] = seq;
         helloAt[seq & 7] = now;
         Send(hello, hostIp, htons(static_cast<u_short>(hostGamePort + coop_lobby::kLobbyPortOffset)));
@@ -827,6 +917,7 @@ void IdleStatus(DWORD now) {
     else if (_strnicmp(status, "loading", 7) == 0 || _strnicmp(status, "rejoin co-op", 12) == 0) SetIdleStatus();
 }
 void Tick(DWORD now) {
+    master_admission::Tick(now);
     LoadJoinRole();
     if (role == Role::None) IdleStatus(now);
     if (role == Role::None || sock == INVALID_SOCKET) return;

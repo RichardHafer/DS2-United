@@ -108,8 +108,7 @@ void __fastcall OnSaveUserSetting(void* self, void*, const char* key, const char
     char k[96] = "", v[256] = "";
     if (!CopyString(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(key)), k, sizeof(k)) || !k[0]) return;
     CopyString(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(value)), v, sizeof(v));
-    WritePrivateProfileStringA("UserSettings", k, v, mpnative::profilePath.c_str());
-    InterlockedIncrement(&savesStored);
+    bool stored = mpnative::WriteProfileValue("UserSettings", k, v);
     const uint32_t dgm = Dgm();
     uint8_t weapon = 0, skin = 0;
     uint32_t flags = 0;
@@ -124,13 +123,15 @@ void __fastcall OnSaveUserSetting(void* self, void*, const char* key, const char
         }
         // an extra row saves an empty weapon name (the native name table holds 6): its name comes from DGM+0xF1
         if (weapon >= 6 && weapon < 6 + kExtraCount) std::snprintf(weaponName, sizeof(weaponName), "%s", kExtraGuns[weapon - 6].name);
-        WritePrivateProfileStringA("Profile", "WeaponName", weaponName, mpnative::profilePath.c_str());
-        WritePrivateProfileStringA("Profile", "SuitName", suitName, mpnative::profilePath.c_str());
+        stored = mpnative::WriteProfileValue("Profile", "WeaponName", weaponName) && stored;
+        stored = mpnative::WriteProfileValue("Profile", "SuitName", suitName) && stored;
         mpnative::profile.weapon = weapon;
         mpnative::profile.skin = skin;
-        mpnative::SaveProfile();
+        stored = mpnative::SaveProfile() && stored;
     }
-    Line("setting %s = \"%s\" kept in DS2Profile.ini (%s; weapon %u skin %u, DGM flags %08X)", k, v, hub ? "the hub's save ran too" : "no hub", weapon, skin, flags);
+    if (stored) InterlockedIncrement(&savesStored);
+    Line("setting %s = \"%s\" %s (%s; weapon %u skin %u, DGM flags %08X)", k, v,
+         stored ? "saved in DS2Profile.ini" : "not yet saved; check profile retry diagnostics", hub ? "the hub's save ran too" : "no hub", weapon, skin, flags);
 }
 
 // --- the unlock data ---

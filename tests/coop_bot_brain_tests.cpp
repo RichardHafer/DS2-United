@@ -702,6 +702,34 @@ void RipperThrows() {
     assert(b.Tick(p).altFire);
 }
 
+// The rivet gun: single rivets at limbs at its own 0.2 s rate, the shrapnel on one close by,
+// never with the leader beside that one.
+void RivetGunRateAndShrapnel() {
+    Brain b;
+    Perception p = Armed(Gun::RivetGun);
+    p.stasis01 = 0.0f;
+    p.enemies[0] = Slasher(80, {0, 0, 9});
+    p.enemyCount = 1;
+    Command c = b.Tick(p);
+    assert(c.fire && !c.altFire);
+    p.now += 250;
+    c = b.Tick(p);
+    assert(c.fire);   // the cutter would wait 450 ms
+    Brain near;
+    Perception q = Armed(Gun::RivetGun);
+    q.stasis01 = 0.0f;
+    q.enemies[0] = Slasher(81, {0, 0, 2.5f});
+    q.enemyCount = 1;
+    q.leader = {0, 0, -6};
+    c = near.Tick(q);
+    assert(c.altFire && !c.fire);
+    Brain crowded;
+    Perception r = q;
+    r.leader = {0.5f, 0, 3.0f};   // right by the target
+    c = crowded.Tick(r);
+    assert(!c.altFire);
+}
+
 // The seeker: the scope on first, then the shot.
 void SeekerZoomsFirst() {
     Brain b;
@@ -870,6 +898,26 @@ void FlameCanisterNeedsFuel() {
     p.guns[0].clip = 40;
     Brain b;
     assert(b.Tick(p).altFire);
+}
+
+// The stream does not flicker with an aim error wobbling around 8 degrees.
+void FlameHoldsThroughAimWobble() {
+    Perception p = Armed(Gun::Flamethrower);
+    p.enemies[0] = Slasher(84, {0, 0, 3});
+    p.enemyCount = 1;
+    p.guns[0].clip = 10;   // no canister
+    Brain b;
+    p.now = 1000;
+    p.aimErrorDeg = 5.0f;
+    assert(b.Tick(p).holdFire);
+    for (int i = 1; i <= 20; ++i) {
+        p.now = 1000 + i * 16;
+        p.aimErrorDeg = (i % 2) ? 12.0f : 6.0f;
+        assert(b.Tick(p).holdFire);
+    }
+    p.now += 16;
+    p.aimErrorDeg = 40.0f;   // well off: lets go
+    assert(!b.Tick(p).holdFire);
 }
 
 // Surrounded by three: the contact beam's slam.
@@ -3754,11 +3802,13 @@ int main() {
     PulseInBursts();
     GrenadeNeedsTwentyFive();
     RipperThrows();
+    RivetGunRateAndShrapnel();
     SeekerZoomsFirst();
     DetonatorInTheirWay();
     ContactChargesAndReleases();
     ForceBeamHoldsTheAim();
     FlameCanisterNeedsFuel();
+    FlameHoldsThroughAimWobble();
     SlamsWhenSurrounded();
     NoBurstsNearPlayers();
     FightsFromTheLeadersSide();

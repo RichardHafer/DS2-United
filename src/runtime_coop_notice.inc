@@ -25,6 +25,12 @@ constexpr uint32_t kPlayerHudOffset = 0xFB8;
 constexpr uint32_t kMagic = 0x3248434C;           // 'LCH2'
 uint32_t slotHash = 0x0B768C07;
 volatile LONG table = 0;                          // header of the text table, 0 until found (scan thread)
+// Every loaded table: a level brings its own next to the global one (Survival on an MP map
+// loads two) and the RIG may resolve the hash in either, so the borrowed entry is pointed
+// at our text in all of them. Otherwise the other table shows the export placeholder.
+constexpr unsigned kMaxTables = 8;
+volatile LONG tables[kMaxTables]{};
+volatile LONG tableCount = 0;
 volatile LONG scanWanted = 0;
 char buffer[200] = "";
 volatile LONG shown = 0, scans = 0, notFound = 0, faults = 0, patched = 0;
@@ -39,7 +45,8 @@ bool TableValid(uint32_t t) {
 // region took the game thread for a noticeable moment, so the walk runs on a
 // thread of its own (reads only): while in a level or asked for, at most once
 // per ten seconds after a miss.
-uint32_t ScanForTable() {
+unsigned ScanForTables(uint32_t* out, unsigned max) {
+    unsigned n = 0;
     MEMORY_BASIC_INFORMATION mbi{};
     uintptr_t at = 0x10000;
     // In 64 KB pieces: a whole heap region (up to 512 MB in a 32-bit game) in
@@ -56,27 +63,43 @@ uint32_t ScanForTable() {
                 for (size_t i = 0; i + 4 <= got; i += 4) {
                     if (*reinterpret_cast<uint32_t*>(&chunk[i]) != kMagic) continue;
                     const uint32_t candidate = static_cast<uint32_t>(piece + i);
-                    if (TableValid(candidate)) return candidate;
+                    if (n < max && TableValid(candidate)) out[n++] = candidate;
                 }
             }
         }
         at = next;
     }
-    return 0;
+    return n;
+}
+bool AllTablesValid() {
+    const LONG n = InterlockedCompareExchange(&tableCount, 0, 0);
+    if (n <= 0) return false;
+    for (LONG i = 0; i < n && i < static_cast<LONG>(kMaxTables); ++i)
+        if (!TableValid(static_cast<uint32_t>(InterlockedCompareExchange(&tables[i], 0, 0)))) return false;
+    return true;
 }
 DWORD WINAPI ScanThread(void*) {
-    DWORD lastMiss = 0;
+    DWORD lastMiss = 0, lastScan = 0;
+    bool wasInLevel = false;
     for (;;) {
         Sleep(500);
-        if (TableValid(static_cast<uint32_t>(InterlockedCompareExchange(&table, 0, 0)))) continue;
-        if (!inLevel && !InterlockedCompareExchange(&scanWanted, 0, 0)) continue;
         const DWORD now = GetTickCount();
+        // a level that just started may load its own table a moment later: look again then
+        const bool levelStarted = inLevel && !wasInLevel;
+        wasInLevel = inLevel;
+        const bool stale = inLevel && lastScan && now - lastScan > 20000;
+        if (AllTablesValid() && !levelStarted && !stale && !InterlockedCompareExchange(&scanWanted, 0, 0)) continue;
+        if (!inLevel && !InterlockedCompareExchange(&scanWanted, 0, 0)) continue;
         if (lastMiss && now - lastMiss < 10000) continue;
         InterlockedIncrement(&scans);
-        const uint32_t found = ScanForTable();
-        InterlockedExchange(&table, static_cast<LONG>(found));
+        uint32_t found[kMaxTables]{};
+        const unsigned n = ScanForTables(found, kMaxTables);
+        for (unsigned i = 0; i < kMaxTables; ++i) InterlockedExchange(&tables[i], static_cast<LONG>(i < n ? found[i] : 0));
+        InterlockedExchange(&tableCount, static_cast<LONG>(n));
+        InterlockedExchange(&table, static_cast<LONG>(n ? found[0] : 0));
         InterlockedExchange(&scanWanted, 0);
-        if (found) lastMiss = 0;
+        lastScan = now;
+        if (n) lastMiss = 0;
         else { lastMiss = now; InterlockedIncrement(&notFound); }
     }
 }
@@ -145,21 +168,35 @@ bool PatchAppend(uint32_t t, TextAppend& a) {
 }
 void ApplyOverrides() {
     if (!overrideCount && !appendCount) return;
-    const uint32_t t = FindTable();
-    if (!t) return;
-    for (unsigned i = 0; i < overrideCount; ++i) {
-        if (PatchHash(t, overrides[i].hash, overrides[i].text)) InterlockedIncrement(&overridePatches);
-        else InterlockedIncrement(&overrideMisses);
-    }
-    for (unsigned i = 0; i < appendCount; ++i) {
-        if (PatchAppend(t, appends[i])) InterlockedIncrement(&appendPatches);
-        else InterlockedIncrement(&appendMisses);
+    if (!FindTable()) return;
+    const LONG n = InterlockedCompareExchange(&tableCount, 0, 0);
+    for (LONG k = 0; k < n && k < static_cast<LONG>(kMaxTables); ++k) {
+        const uint32_t t = static_cast<uint32_t>(InterlockedCompareExchange(&tables[k], 0, 0));
+        if (!TableValid(t)) continue;
+        for (unsigned i = 0; i < overrideCount; ++i) {
+            if (PatchHash(t, overrides[i].hash, overrides[i].text)) InterlockedIncrement(&overridePatches);
+            else InterlockedIncrement(&overrideMisses);
+        }
+        for (unsigned i = 0; i < appendCount; ++i) {
+            if (PatchAppend(t, appends[i])) InterlockedIncrement(&appendPatches);
+            else InterlockedIncrement(&appendMisses);
+        }
     }
 }
-// Point the borrowed entry at the local buffer. Binary search over the sorted hashes.
+// Point the borrowed entry at the local buffer in every known table.
+bool PatchOne(uint32_t t);
 bool Patch() {
-    const uint32_t t = FindTable();
-    if (!t) return false;
+    if (!FindTable()) return false;
+    bool any = false;
+    const LONG n = InterlockedCompareExchange(&tableCount, 0, 0);
+    for (LONG i = 0; i < n && i < static_cast<LONG>(kMaxTables); ++i) {
+        const uint32_t t = static_cast<uint32_t>(InterlockedCompareExchange(&tables[i], 0, 0));
+        if (TableValid(t) && PatchOne(t)) any = true;
+    }
+    return any;
+}
+// Binary search over the sorted hashes.
+bool PatchOne(uint32_t t) {
     uint32_t count = 0, hashes = 0, strings = 0;
     Read(t + 0x10, &count, 4); Read(t + 0x18, &hashes, 4); Read(t + 0x1C, &strings, 4);
     uint32_t lo = 0, hi = count;
@@ -273,11 +310,11 @@ void WriteDiagnostics(FILE* log) {
                      InterlockedCompareExchange(&queuedIn, 0, 0) + InterlockedCompareExchange(&queuedDropped, 0, 0);
     if (now == last) return;
     last = now;
-    std::fprintf(log, "coop_notice shown=%ld scans=%ld not_found=%ld patched=%ld faults=%ld table=%08X exported queued=%ld shown=%ld dropped=%ld\n",
+    std::fprintf(log, "coop_notice shown=%ld scans=%ld not_found=%ld patched=%ld faults=%ld table=%08X tables=%ld exported queued=%ld shown=%ld dropped=%ld\n",
                  InterlockedCompareExchange(&shown, 0, 0), InterlockedCompareExchange(&scans, 0, 0),
                  InterlockedCompareExchange(&notFound, 0, 0), InterlockedCompareExchange(&patched, 0, 0),
                  InterlockedCompareExchange(&faults, 0, 0), static_cast<uint32_t>(InterlockedCompareExchange(&table, 0, 0)),
-                 InterlockedCompareExchange(&queuedIn, 0, 0), InterlockedCompareExchange(&queuedShown, 0, 0),
+                 InterlockedCompareExchange(&tableCount, 0, 0), InterlockedCompareExchange(&queuedIn, 0, 0), InterlockedCompareExchange(&queuedShown, 0, 0),
                  InterlockedCompareExchange(&queuedDropped, 0, 0));
 }
 }  // namespace notice

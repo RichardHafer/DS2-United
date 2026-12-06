@@ -106,6 +106,19 @@ void HostTab() {
     assert(v.maxAlive == 0);
     StepHostValue(v, kMaxAlive, 50, 14);
     assert(v.maxAlive == 40);
+    // the bot rows: a value row and a switch, neither the director's nor everyone's, no confirmation
+    assert(HostRowHasValue(kBotRespawnTime) && !HostRowHasValue(kBotsCanDie));
+    assert(!HostRowIsDirector(kBotsCanDie) && !HostRowIsEveryone(kBotsCanDie) && !HostRowNeedsConfirm(kBotsCanDie));
+    assert(!HostRowIsDirector(kBotRespawnTime) && !HostRowIsEveryone(kBotRespawnTime) && !HostRowNeedsConfirm(kBotRespawnTime));
+    assert(std::strcmp(HostRowName(kBotsCanDie), "Bots can die (campaign)") == 0);
+    v.botRespawnS = 20;
+    StepHostValue(v, kBotRespawnTime, 1, 14);
+    assert(v.botRespawnS == 25);
+    StepHostValue(v, kBotRespawnTime, -5, 14);   // Shift: 25 s down, held at the minimum
+    assert(v.botRespawnS == 5);
+    StepHostValue(v, kBotRespawnTime, 100, 14);
+    assert(v.botRespawnS == 300);
+    assert(v.maxAlive == 40 && v.wave == 999);   // the other values stay
 }
 
 void Confirming() {

@@ -40,6 +40,7 @@ struct Peer {
     // and a forwarded player gets a slot with no address of its own: known
     // by token, never written to directly.
     uint32_t relayed = 0;
+    uint32_t expectedMachine = 0xFFFFFFFFu;  // assigned by the lobby or host roster
 
     bool Is(uint32_t otherIp, uint16_t otherPort) const {
         return used && !relayed && ip == otherIp && port == otherPort;
@@ -70,6 +71,44 @@ struct RestartRequest {
 struct Table {
     Peer peers[kMaxPeers]{};
     unsigned learned = 0, rejected = 0, recycled = 0;
+
+    bool AdmittedEndpoint(uint32_t ip, uint16_t port, uint32_t localMachine) const {
+        for (const auto& peer : peers)
+            if (peer.Is(ip, port) && peer.configured && peer.expectedMachine < kMaxPeers && peer.expectedMachine != localMachine) return true;
+        return false;
+    }
+
+    bool CanClaimMachine(const Peer& peer, uint32_t machine, uint32_t localMachine) const {
+        if (machine >= kMaxPeers || machine == localMachine) return false;
+        if (peer.expectedMachine != 0xFFFFFFFFu && peer.expectedMachine != machine) return false;
+        if (peer.machine != 0xFFFFFFFFu && peer.machine != machine) return false;
+        for (const auto& other : peers) {
+            if (&other == &peer || !other.used) continue;
+            if (other.machine != machine && other.expectedMachine != machine) continue;
+            if (!other.relayed || !peer.token || peer.token != other.token) return false;
+        }
+        return true;
+    }
+    bool BindMachine(Peer& peer, uint32_t machine, uint32_t localMachine) {
+        if (machine >= kMaxPeers || machine == localMachine ||
+            (peer.machine != 0xFFFFFFFFu && peer.machine != machine) ||
+            (peer.expectedMachine != 0xFFFFFFFFu && peer.expectedMachine != machine)) { ++rejected; return false; }
+        for (const auto& other : peers) {
+            if (&other != &peer && other.used && !other.relayed &&
+                (other.machine == machine || other.expectedMachine == machine)) { ++rejected; return false; }
+        }
+        peer.expectedMachine = machine;
+        peer.machine = machine;
+        return true;
+    }
+    bool CanIdentify(const Peer& peer, uint32_t token) const {
+        if (!token) return false;
+        for (const auto& other : peers) {
+            if (&other != &peer && other.used && other.token == token && !other.relayed &&
+                other.expectedMachine != 0xFFFFFFFFu) return false;
+        }
+        return true;
+    }
 
     unsigned Count() const {
         unsigned n = 0;
@@ -157,6 +196,8 @@ struct Table {
     Peer* AcceptRelayed(uint32_t token, uint32_t machine, uint32_t now) {
         if (!token) return nullptr;
         if (Peer* known = FindByToken(token)) {
+            if (machine != 0xFFFFFFFFu && ((known->machine != 0xFFFFFFFFu && known->machine != machine) ||
+                (known->expectedMachine != 0xFFFFFFFFu && known->expectedMachine != machine))) { ++rejected; return nullptr; }
             known->lastSeen = now;
             if (machine != 0xFFFFFFFF) known->machine = machine;
             return known;
@@ -187,7 +228,8 @@ struct Table {
     // another slot means the same machine came back from a new address, so the
     // old slot goes rather than two slots claiming one player.
     void Identify(Peer& peer, uint32_t token, uint32_t machine) {
-        if (!token) return;
+        if (!CanIdentify(peer, token)) { ++rejected; return; }
+        if (machine != 0xFFFFFFFFu && peer.expectedMachine != 0xFFFFFFFFu && machine != peer.expectedMachine) { ++rejected; return; }
         for (auto& other : peers) {
             if (&other == &peer || !other.used || other.token != token) continue;
             other = Peer{};

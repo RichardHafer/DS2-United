@@ -240,6 +240,7 @@ void Note(const char* path, bool frontend, bool redirected, uint32_t caller) {
 }
 uint32_t __fastcall OnOpen(void* op, void*, const char* path, uint32_t a2, uint32_t a3, uint32_t a4, uint32_t a5) {
     InterlockedIncrement(&opens);
+    ds1level::NoteOpen(path);   // the DS1 level's load diagnostics, idle otherwise
     bool frontend = false, skins = false, global = false, loading = false, mp = false;
     __try {
         frontend = path && IsFrontendPath(path);

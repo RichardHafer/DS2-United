@@ -57,6 +57,7 @@ bool freeCam = false, recording = false, playing = false, slow = false, frozen =
 Pose pose;
 coop_camtools::Flight flight;
 float speedMul = 1.0f, gameFov = 1.2217305f, timeScale = 0.25f;
+float lookMul = 1.0f;   // the turn speed's share of [CameraTools] LookSpeed, changed in flight
 coop_camtools::Path path;
 LARGE_INTEGER frequency{};
 LONGLONG lastTick = 0, recordStart = 0, playStart = 0, lastLog = 0;
@@ -353,17 +354,22 @@ void Frame(uint32_t blender, LONGLONG now) {
     if (freeCam && !playing) {
         const bool up = coop_camtools::Repeat(speedUpRep, KeyHeld(speedUpKey, focused) || padHeld[kPadSpeedUp], dt);
         const bool down = coop_camtools::Repeat(speedDownRep, KeyHeld(speedDownKey, focused) || padHeld[kPadSpeedDown], dt);
+        // with Shift (keyboard) or Start (pad) held the same keys change how fast the camera turns
+        const bool lookMode = (focused && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) || (havePad && (pad.buttons & coop_camtools::kStart));
         if (up != down) {
-            speedMul = coop_camtools::SpeedStep(speedMul, up ? 1 : -1);
+            float& mul = lookMode ? lookMul : speedMul;
+            mul = coop_camtools::SpeedStep(mul, up ? 1 : -1);
             char value[32];
-            std::snprintf(value, sizeof(value), "%.2fx", speedMul);
-            Say("CAMERA SPEED", value);
+            std::snprintf(value, sizeof(value), "%.2fx", mul);
+            Say(lookMode ? "TURN SPEED" : "CAMERA SPEED", value);
         }
         if (PadPressed(kPadReset) || Pressed(resetKey, focused)) { pose.roll = 0.0f; pose.fov = gameFov; Say("VIEW RESET", ""); }
         const float roll = ((padHeld[kPadRollRight] || KeyHeld(rollRightKey, focused)) ? 1.0f : 0.0f) - ((padHeld[kPadRollLeft] || KeyHeld(rollLeftKey, focused)) ? 1.0f : 0.0f);
         const float zoom = ((padHeld[kPadZoomIn] || KeyHeld(zoomInKey, focused)) ? 1.0f : 0.0f) - ((padHeld[kPadZoomOut] || KeyHeld(zoomOutKey, focused)) ? 1.0f : 0.0f);
         coop_camtools::Pad idle;
-        coop_camtools::Fly(pose, flight, havePad ? pad : idle, speedMul, dt, tuning, roll, zoom);
+        coop_camtools::Tuning turned = tuning;
+        turned.lookSpeed *= lookMul;
+        coop_camtools::Fly(pose, flight, havePad ? pad : idle, speedMul, dt, turned, roll, zoom);
     }
     if (playing) {
         const float t = static_cast<float>(Seconds(playStart, now));
@@ -405,6 +411,26 @@ void __cdecl OnRenderPoll(int arg) {
     uint32_t manager = 0;
     const uint32_t blender = Blender0(manager);
     FrameSafe(blender, now.QuadPart);
+    downed::RenderFacing();   // after the game's update, before the draw: the lying body and the reviver keep their facing
+    // a downed local Isaac: the gameplay camera lowered for the render only, like the free camera
+    Pose low;
+    const bool lowered = !(freeCam || playing) && blender && ReadPose(blender, low);
+    const float drop = lowered ? downed::CameraDrop(low.pos[1]) : 0.0f;
+    if (drop > 0.0f) {
+        alignas(16) uint8_t keep[0x90];
+        uint8_t* live = reinterpret_cast<uint8_t*>(static_cast<uintptr_t>(blender));
+        if (CopyBlender(keep, live)) {
+            low.pos[1] -= drop;
+            alignas(16) uint8_t moved[0x90];
+            std::memcpy(moved, keep, sizeof(moved));
+            WritePose(moved, low);
+            if (CopyBlender(live, moved) && ApplyRender(manager, live)) InterlockedIncrement(&downed::cameraDropFrames);
+            pollHook.ccall<void>(arg);
+            CopyBlender(live, keep);
+            ApplyRender(manager, live);
+            return;
+        }
+    }
     if (!(freeCam || playing) || !blender) {
         if (!blender) InterlockedIncrement(&skipsNoManager);
         pollHook.ccall<void>(arg);

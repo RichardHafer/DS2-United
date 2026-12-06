@@ -27,6 +27,7 @@
 #include "generated_internal_messages.h"
 #include "generated_message_names.h"
 #include "generated_ride_triggers.h"
+#include "coop_versus_start.h"
 
 // A list of messages from the INI, by name or by 8-digit hex hash, so each
 // sequence message can be set to mirrored or held (20:30). Names come from
@@ -69,6 +70,10 @@ namespace cutscene { bool Following(); bool Leading(); bool PartnerInScene(unsig
 namespace worldcalls { bool DoorCloseCull(uint32_t hash); }   // runtime_coop_worldcalls.inc
 namespace zoneobj { bool Drops(uint32_t hash, bool nested); bool Local(uint32_t hash); }   // runtime_coop_zoneobj.inc
 namespace mpmap { bool InVisit(); }   // runtime_coop_mpmap.inc
+namespace versus {
+bool NativeStartContext(uint64_t& matchId, uint8_t& round, unsigned& map, bool& ready);
+void AbortMatch(DWORD now, const char* reason);
+}
 namespace objonce { bool OnLocal(uint32_t hash); bool Is(uint32_t hash); bool AllowReplay(uint32_t hash); bool Mark(uint32_t hash); void NoteReplayed(uint32_t hash);
                     bool FromHistory(uint32_t hash); extern volatile LONG journaled, sentAnyway; }   // runtime_coop_objonce.inc
 namespace level { bool PeerInMenu(uint32_t token, DWORD now); }   // runtime_coop_level.inc
@@ -100,6 +105,9 @@ constexpr uint32_t kBuckets = 0x1000;
 constexpr uint32_t kRdataLo = 0x1600000, kRdataHi = 0x1880000;
 
 safetyhook::InlineHook dispatchHook;
+coop_versus_start::Hold nativeStart;
+volatile LONG nativeStartHeld = 0, nativeStartDuplicates = 0, nativeStartReleased = 0, nativeStartDiscarded = 0, nativeStartFaults = 0;
+bool NativeStartInstalled() { return installed && static_cast<bool>(dispatchHook); }
 coop_gate::Queue queue;
 coop_gate_wire::Announcer announcer;
 constexpr uint32_t kVoteLingerMs = 3000;   // a released vote still goes out this long
@@ -232,7 +240,8 @@ bool holdNoticeShown = false;
 // its oldest line (05.10.: a prop hit logged every frame pushed the bots' kinesis
 // lines out); how many is logged.
 constexpr unsigned kEvents = 64;
-char events[kEvents][256]{};
+// 1024: the kinesis and alt fire traces ran past 256 and lost their verdicts (30.11.)
+char events[kEvents][1024]{};
 unsigned eventHead = 0, eventCount = 0, eventsOverwritten = 0;
 // Its own mutex, never the queue's: Event() is called from inside queue
 // scopes all over, and MSVC's std::mutex throws system_error on a recursive
@@ -636,6 +645,8 @@ volatile LONG passedSequenceStep = 0, earlyVotes = 0;
 // partner's new votes for the same message in the reloaded world are real.
 volatile LONG restartPending = 0;
 void OnRestart(const char* why) {
+    if (nativeStart.pending) InterlockedIncrement(&nativeStartDiscarded);
+    nativeStart.Reset();
     InterlockedExchange(&restartPending, 1);
     unsigned cleared = 0;
     {
@@ -849,10 +860,91 @@ struct DispatchDepth {
 // Daina's FuncSpawn completion starts her idle clip on the local actor.
 constexpr uint32_t kDainaSpawnPose = 0x6F416682;
 volatile LONG dainaSpawnPoses = 0;
+coop_versus_start::Context NativeStartState() {
+    coop_versus_start::Context context;
+    if (!versus::NativeStartContext(context.match, context.round, context.map, context.ready)) return {};
+    return context;
+}
+// Every listener must be a complete, readable MultiManager chain. Its retail
+// handler accepts an absent source; unrelated handlers may require a payload.
+bool NativeStartListeners(uint32_t hash) {
+    uint32_t table = 0, entry = 0;
+    if (!Read(base + kRegistryRva, &table, 4) || !table || !Read(table + (hash & (kBuckets - 1)) * 4, &entry, 4)) return false;
+    bool found = false;
+    for (unsigned i = 0; entry && i < 64; ++i) {
+        uint32_t key = 0;
+        if (!Read(entry + 0x10, &key, 4)) return false;
+        if (key == hash) { found = true; break; }
+        if (!Read(entry, &entry, 4)) return false;
+    }
+    if (!found) return false;
+    uint32_t list = 0;
+    if (!Read(entry + 4, &list, 4)) return false;
+    unsigned count = 0;
+    for (unsigned i = 0; list && i < 8; ++i) {
+        uint32_t node = 0;
+        if (!Read(list + 8, &node, 4)) return false;
+        for (unsigned j = 0; node && j < 64; ++j) {
+            uint32_t object = 0, vtable = 0;
+            if (!Read(node + 0x0C, &object, 4) || !object || !Read(object, &vtable, 4) || vtable != base + 0x1721178) return false;
+            ++count;
+            if (!Read(node + 4, &node, 4)) return false;
+        }
+        if (node || !Read(list, &list, 4)) return false;
+    }
+    return !list && count != 0;
+}
+bool HoldNativeStart(const void* message, int flags) {
+    const auto context = NativeStartState();
+    if (nativeStart.pending && (!context.Valid() || !nativeStart.context.Same(context))) InterlockedIncrement(&nativeStartDiscarded);
+    nativeStart.Sync(context);
+    uint32_t hash = 0;
+    if (!context.Valid() || !message || !Read(reinterpret_cast<uintptr_t>(message), &hash, 4) || hash != coop_versus_start::Opening(context.map)) return false;
+    coop_versus_start::Message copy;
+    copy.flags = flags;
+    if (!Read(reinterpret_cast<uintptr_t>(message), copy.raw, sizeof(copy.raw))) {
+        InterlockedIncrement(&nativeStartFaults);
+        versus::AbortMatch(GetTickCount(), "the native round opening message was unreadable");
+        return true;
+    }
+    const auto result = nativeStart.Offer(context, copy);
+    if (result == coop_versus_start::Capture::Held) {
+        InterlockedIncrement(&nativeStartHeld);
+        Event("versus native start held match=%016llX round=%u map=%u hash=%08X ready=%d", context.match, context.round, context.map, hash, context.ready ? 1 : 0);
+    } else InterlockedIncrement(&nativeStartDuplicates);
+    return true;
+}
+__declspec(noinline) bool DispatchNativeStart(coop_versus_start::Message& message) {
+    __try { dispatchHook.call<bool>(message.raw, message.flags); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+void PollNativeStart(DWORD now) {
+    const auto context = NativeStartState();
+    if (nativeStart.pending && (!context.Valid() || !nativeStart.context.Same(context))) InterlockedIncrement(&nativeStartDiscarded);
+    nativeStart.Sync(context);
+    if (!context.ready || !nativeStart.pending) return;
+    const uint32_t hash = coop_versus_start::Opening(context.map);
+    if (!NativeStartListeners(hash)) {
+        nativeStart.Reset();
+        InterlockedIncrement(&nativeStartFaults);
+        versus::AbortMatch(now, "the native round opening listeners were missing or unsafe");
+        return;
+    }
+    coop_versus_start::Message message;
+    if (!nativeStart.Take(context, message)) return;
+    if (!DispatchNativeStart(message)) {
+        InterlockedIncrement(&nativeStartFaults);
+        versus::AbortMatch(now, "the native round opening dispatch faulted");
+        return;
+    }
+    InterlockedIncrement(&nativeStartReleased);
+    Event("versus native start released match=%016llX round=%u map=%u hash=%08X source=none", context.match, context.round, context.map, hash);
+}
 bool __cdecl OnDispatch(void* message, int flags) {
     if (g_selfDrive) DriveSelf();   // skipped when nested (see DriveSelf)
     const DispatchDepth depth;
     InterlockedIncrement(&dispatched);
+    if (HoldNativeStart(message, flags)) return true;
     {
         // A Zone visit's map never ends: its end messages are dropped whoever sends them.
         uint32_t zoneHash = 0;
@@ -1229,6 +1321,7 @@ void Tick(DWORD now) {
         releasedNext = 0;
     }
     if (!installed) return;
+    PollNativeStart(now);
     if (holdNotice) { holdNotice = false; if (!holdNoticeSince) holdNoticeSince = now; }
     if (holdNoticeSince && !holdNoticeShown && now - holdNoticeSince >= kNoticeAfterMs) {
         holdNoticeShown = true;
@@ -1466,6 +1559,9 @@ bool Install(FILE* log, const std::string& ini) {
 }
 
 void WriteDiagnostics(FILE* log) {
+    std::fprintf(log, "versus native start hold installed=%d held=%ld duplicate=%ld released=%ld discarded=%ld faults=%ld\n",
+                 NativeStartInstalled() ? 1 : 0, InterlockedCompareExchange(&nativeStartHeld, 0, 0), InterlockedCompareExchange(&nativeStartDuplicates, 0, 0),
+                 InterlockedCompareExchange(&nativeStartReleased, 0, 0), InterlockedCompareExchange(&nativeStartDiscarded, 0, 0), InterlockedCompareExchange(&nativeStartFaults, 0, 0));
     if (!installed) return;
     static LONG lastDispatched = -1;
     const LONG now = InterlockedCompareExchange(&dispatched, 0, 0);

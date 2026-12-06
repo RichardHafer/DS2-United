@@ -106,7 +106,7 @@ bool Allow(uint32_t object) {
     return false;
 }
 bool Send(const coop_template::Packet& packet) {
-    return ::sendto(dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
+    return relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
         reinterpret_cast<sockaddr*>(&partnerAddr), sizeof(partnerAddr)) == sizeof(packet);
 }
 bool ReceiveSticky(coop_template::Packet packet, uint32_t now);

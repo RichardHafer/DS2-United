@@ -31,7 +31,7 @@
 //  * The controller filter 0x004132C0 (cdecl, returns true to block): the
 //    ControllerManager ([0x0201C0AC]) answers every query with "no input"
 //    for the frame when it says so (0x0077E7E0 stores !filter at +0x18D0).
-namespace bot { bool MortalNow(); }   // runtime_coop_bot.inc
+namespace bot { bool SharedMortal(); }   // runtime_coop_bot.inc
 namespace scenepartner { bool IsPuppet(uint32_t ghost); }   // runtime_coop_scenepartner.inc
 namespace cutscene {
 bool installed = false, hidePartners = true, leaderOnly = true, blockInput = true, followerInvincible = true;
@@ -157,6 +157,34 @@ bool Hide(uint32_t entity, uint32_t& vtableOut) {
     vtableOut = vtable;
     return true;
 }
+// Items and helmets are hidden through the base Entity hide count alone (0x007D1090 / 0x007D10C0:
+// +0x16D counts, the first hide and the last show call the render hide and show, vt+0x120 /
+// vt+0x11C). Their own hide slot (a gun's 0x00DBA510) also stops their effects: the stop
+// (0x006D8060) cuts the effect loose from its owner, the show starts a new one, and the old light
+// stayed where it was for good (30.11., user: glows left behind after many dances; the same leak
+// as the light at a respawned corpse).
+constexpr uint32_t kHideCountRva = 0x3D1090, kShowCountRva = 0x3D10C0;
+bool HideQuiet(uint32_t entity, uint32_t& vtableOut) {
+    uint32_t vtable = 0;
+    if (!entity || !Read(entity, &vtable, 4) || vtable < base + gate::kRdataLo || vtable >= base + gate::kRdataHi) return false;
+    __try {
+        reinterpret_cast<void(__thiscall*)(void*)>(base + kHideCountRva)(reinterpret_cast<void*>(static_cast<uintptr_t>(entity)));
+    } __except (Filter(GetExceptionCode())) {
+        return false;
+    }
+    vtableOut = vtable;
+    return true;
+}
+void ShowQuiet(uint32_t entity, uint32_t vtable) {
+    uint32_t now = 0;
+    if (!entity || !Read(entity, &now, 4) || now != vtable) { InterlockedIncrement(&showSkipped); return; }
+    __try {
+        reinterpret_cast<void(__thiscall*)(void*)>(base + kShowCountRva)(reinterpret_cast<void*>(static_cast<uintptr_t>(entity)));
+        InterlockedIncrement(&shown);
+    } __except (Filter(GetExceptionCode())) {
+        InterlockedIncrement(&showSkipped);
+    }
+}
 // Shown only while the object is provably the one that was hidden: a body while it is
 // still this partner's ghost, an item while it is still in that ghost's hands.
 // Anything else was freed (level change, disconnect) and took its hide count
@@ -211,11 +239,11 @@ void ShowSlot(unsigned s, uint32_t liveGhost) {
     Hidden& h = hidden[s];
     const bool bodyOk = liveGhost ? liveGhost == h.body : StillHisGhost(h, SlotMachine(s));
     if (h.item) {
-        if (bodyOk && ActiveItem(h.body) == h.item) Show(h.item, h.itemVtable);
+        if (bodyOk && ActiveItem(h.body) == h.item) ShowQuiet(h.item, h.itemVtable);
         else InterlockedIncrement(&showSkipped);
     }
     if (h.helmet) {
-        if (bodyOk && Helmet(h.body) == h.helmet) Show(h.helmet, h.helmetVtable);
+        if (bodyOk && Helmet(h.body) == h.helmet) ShowQuiet(h.helmet, h.helmetVtable);
         else InterlockedIncrement(&showSkipped);
     }
     if (h.body && !h.bodyShown) {
@@ -256,7 +284,7 @@ void HidePartners(bool watchersOnly = false) {
             // a puppet stands in the scene: its body and helmet show, its gun stays hidden
             if (h.body == ghost) Show(h.body, h.bodyVtable);
             else if (!h.body) { h.body = ghost; Read(ghost, &h.bodyVtable, 4); }
-            if (h.helmet) { Show(h.helmet, h.helmetVtable); h.helmet = 0; }
+            if (h.helmet) { ShowQuiet(h.helmet, h.helmetVtable); h.helmet = 0; }
             h.bodyShown = true;
             InterlockedIncrement(&puppetBodiesShown);
         } else if (!puppet && h.bodyShown && h.body == ghost && Hide(ghost, h.bodyVtable)) {
@@ -273,15 +301,15 @@ void HidePartners(bool watchersOnly = false) {
         if (!h.body || !IsGhostPlayer(ghost)) continue;   // helmet and gun: an Isaac's only
         const uint32_t helmet = h.bodyShown ? 0 : Helmet(ghost);
         if (helmet != h.helmet) {
-            if (h.helmet) { Show(h.helmet, h.helmetVtable); h.helmet = 0; }
-            if (helmet && Hide(helmet, h.helmetVtable)) { h.helmet = helmet; InterlockedIncrement(&helmetsHidden); }
+            if (h.helmet) { ShowQuiet(h.helmet, h.helmetVtable); h.helmet = 0; }
+            if (helmet && HideQuiet(helmet, h.helmetVtable)) { h.helmet = helmet; InterlockedIncrement(&helmetsHidden); }
         }
         const uint32_t item = ActiveItem(ghost);
         if (item == h.item) continue;
         // He switched weapons: the one he put away is his again (it is alive,
         // it was in his hands a frame ago), the new one is hidden.
-        if (h.item) { Show(h.item, h.itemVtable); h.item = 0; }
-        if (item && Hide(item, h.itemVtable)) { h.item = item; InterlockedIncrement(&itemsHidden); }
+        if (h.item) { ShowQuiet(h.item, h.itemVtable); h.item = 0; }
+        if (item && HideQuiet(item, h.itemVtable)) { h.item = item; InterlockedIncrement(&itemsHidden); }
     }
 }
 
@@ -568,12 +596,14 @@ unsigned char __fastcall OnStartSequence(void* target, void*, uint32_t sequence,
     uint32_t attributes = 0, flags = 0;
     const auto player = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(target)) - kSequenceTarget;
     const bool train = teleport::traintrace::Begin(player, sequence);
+    if (downed::OnStartSequence(player, sequence)) return 1;   // a downed body stands up first; a refused scripted death downs instead
     // The bot never plays a scripted death (a grab, a failed struggle): it would end in a level restart.
     // While bots are mortal (Versus, a necro player in the game) a necro's execution may kill one;
-    // OnDeathSm in runtime_coop_bot.inc still swallows the level-wide death messages.
+    // OnDeathSm in runtime_coop_bot.inc still swallows the level-wide death messages. A bot that
+    // may only die in the campaign ([Bot] CampaignDeath) dies by damage, never by a scripted death.
     if (IsBotEntity(player) && sequence && Read(sequence + 0x0C, &attributes, 4) && attributes &&
         Read(attributes + kSequenceSettings, &flags, 4) && (flags & kScriptedDeathFlag)) {
-        if (!bot::MortalNow()) {
+        if (!bot::SharedMortal()) {
             bot::NoteDeathRefused();
             return 1;
         }
@@ -608,6 +638,7 @@ unsigned char __fastcall OnStartSequence(void* target, void*, uint32_t sequence,
 bool __fastcall OnShouldProcessDamage(void* self, void*, const void* damage) {
     const auto selfEntity = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self));
     if (bot::RefuseHitOnHuman(selfEntity, damage, "the player's damage gate")) return false;
+    if (const int held = downed::GateDamage(selfEntity, damage); held >= 0) return held != 0;   // downed, falling or getting up
     if (IsBotEntity(selfEntity) && !bot::TakesDamage(selfEntity, damage)) return false;
     if (followerInvincible && (Following() || necro::WatchBlocks()) && self && static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self)) == LocalCampaignPlayer()) {
         InterlockedIncrement(&damageBlocked);
@@ -966,13 +997,29 @@ void OnWorldReset() {
     sceneaim::sampleAt = 0;
 }
 
+volatile LONG loadingInputBlocked = 0;
+bool loadingInputOnly = false;
 bool __cdecl OnInputFilter() {
+    if (versus::LoadingHold()) { InterlockedIncrement(&loadingInputBlocked); return true; }
+    if (loadingInputOnly) return filterHook.ccall<bool>();
     bot::WritePad();   // the bot's controller, pad 14, before the ControllerManager reads it
     leadinput::Tick();
     if (blockInput && (Following() || necro::WatchBlocks()) && !leadinput::injecting) { InterlockedIncrement(&inputBlockedFrames); return true; }
     // the curtain after a level start or restart holds the pad too (runtime_coop_streams.inc)
     if (streams::curtain::HoldsInput()) { InterlockedIncrement(&inputBlockedFrames); return true; }
     return filterHook.ccall<bool>();
+}
+
+bool LoadingInputHookReady() { return static_cast<bool>(filterHook); }
+bool EnsureLoadingInputHook(FILE* log) {
+    if (!filterHook) {
+        loadingInputOnly = true;
+        static const unsigned char bytes[] = {0x56,0x8B,0x35,0x78,0x13,0x02,0x02,0x85,0xF6};
+        hook_site::Install(log, "versus loading controller filter", base + kInputFilterRva, bytes, sizeof(bytes),
+                           reinterpret_cast<void*>(OnInputFilter), filterHook);
+    }
+    std::fprintf(log, "versus loading controller hook: %d; raw device state and AI are not frozen\n", filterHook ? 1 : 0);
+    return LoadingInputHookReady();
 }
 
 bool Install(FILE* log, const std::string& ini) {

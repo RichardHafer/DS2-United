@@ -194,6 +194,7 @@ struct Item {
     char label[48] = "";
     char detail[72] = "";
     char reason[20] = "";      // why not, instead of the price
+    int8_t icon = -1;          // the game's item icon (generated_shop_icons.h), -1 none
 };
 enum class Verdict : uint8_t { Ok, Unavailable, TooPoor };
 inline Verdict Check(const Item& item, int64_t credits) {
@@ -407,9 +408,32 @@ struct Metrics {
     int advance[95]{};
     int lineHeight = 0;
 };
+// Pad button glyphs inside a hint: one byte each, drawn by the overlay as Xbox or PlayStation
+// buttons (View::padStyle).
+constexpr char kGlyphA = '\x10', kGlyphB = '\x11', kGlyphX = '\x12', kGlyphY = '\x13', kGlyphLb = '\x14', kGlyphRb = '\x15', kGlyphDpad = '\x16',
+               kGlyphBack = '\x17', kGlyphStick = '\x18', kGlyphL3 = '\x19', kGlyphR3 = '\x1A', kGlyphStart = '\x1B';
+inline bool IsGlyph(char c) { return static_cast<unsigned char>(c) >= 0x10 && static_cast<unsigned char>(c) <= 0x1B; }
+// Keyboard keys inside a hint: the text between kCapOpen and kCapClose is drawn on a key cap.
+// COOP_KEYCAP("SPACE") for a fixed key, KeyCap(vk, buf) for a configured one.
+constexpr char kCapOpen = '\x1C', kCapClose = '\x1D';
+#define COOP_KEYCAP(name) "\x1C" name "\x1D"
+inline int CapPad(const Metrics& m) { return m.lineHeight / 4; }   // inside the cap, each side
+inline int CapGap(const Metrics& m) { return m.lineHeight / 8; }   // after it, before the next text
+inline const char* KeyCap(int vk, char (&out)[24]) {
+    char name[16];
+    std::snprintf(out, sizeof(out), "%c%s%c", kCapOpen, KeyName(vk, name), kCapClose);
+    return out;
+}
+inline int GlyphAdvance(const Metrics& m, char c) {
+    const bool wide = c == kGlyphLb || c == kGlyphRb || c == kGlyphBack || c == kGlyphStart || c == kGlyphL3 || c == kGlyphR3;
+    return m.lineHeight * (wide ? 17 : 12) / 10;
+}
 inline int Advance(const Metrics& m, char c) {
     const unsigned char u = static_cast<unsigned char>(c);
     if (u >= 1 && u <= 3) return 0;   // colour marks of the overlay pages, drawn as nothing
+    if (c == kCapOpen) return CapPad(m);
+    if (c == kCapClose) return CapPad(m) + CapGap(m);
+    if (IsGlyph(c)) return GlyphAdvance(m, c);
     return u >= 32 && u <= 126 ? m.advance[u - 32] : m.advance['?' - 32];
 }
 inline int Measure(const Metrics& m, const char* text) {
@@ -484,6 +508,7 @@ struct Row {
     char label[48];
     char right[24];
     uint8_t style;
+    int8_t icon = -1;   // the item icon, -1 none
 };
 struct View {
     char title[24];
@@ -501,6 +526,7 @@ struct View {
     // another panel's own tabs (the debug menu); zero = the shop's
     int tabCount;
     char tabNames[8][16];
+    uint8_t padStyle;   // 0 the hint names keys; 1 Xbox, 2 PlayStation glyphs
 };
 // The rows of one window of the list, styled for the credits at hand.
 inline void BuildRows(const Item* items, int count, int selected, int top, int visible, int64_t credits, View& v) {
@@ -512,6 +538,7 @@ inline void BuildRows(const Item* items, int count, int selected, int top, int v
         Row& r = v.rows[v.rowCount++];
         const Item& it = items[i];
         std::snprintf(r.label, sizeof(r.label), "%s", it.label);
+        r.icon = it.icon;
         const Verdict verdict = Check(it, credits);
         if (verdict == Verdict::Unavailable) {
             std::snprintf(r.right, sizeof(r.right), "%s", it.reason[0] ? it.reason : "N/A");

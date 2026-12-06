@@ -17,6 +17,9 @@
 #include "../third_party/safetyhook/safetyhook.hpp"
 #include "../src/hook_site.h"
 #include "../src/coop_shop.h"
+#include "../src/coop_emotes.h"
+#include "../src/coop_marks.h"
+#undef small   // rpcndr.h makes it "char"; the overlay uses the name
 
 namespace {
 uintptr_t base = 0x400000;
@@ -39,6 +42,7 @@ void Event(const char* format, ...) {
 }
 }  // namespace gate
 #include "../src/runtime_coop_overlay.inc"
+#include "../src/runtime_coop_emotewheel.inc"
 }  // namespace
 
 int failures = 0;
@@ -73,6 +77,33 @@ coop_shop::View SampleView() {
     std::snprintf(v.status, sizeof(v.status), "%s", "Not enough credits");
     v.statusKind = kStatusBad;
     std::snprintf(v.hint, sizeof(v.hint), "NUM 4/6 TAB   NUM 8/2 SELECT   NUM 5 BUY   NUM 0 CLOSE");
+    return v;
+}
+
+// The emote wheel as runtime_coop_emotes.inc fills it: the placeholder page, hints for keys,
+// an Xbox pad or a PlayStation pad, with or without a pick.
+overlay::WheelView SampleWheel(int i) {
+    using namespace coop_shop;
+    overlay::WheelView v;
+    static const char* const kLabels[8] = {"Casual", "Listen", "Map", "Fidget", "Workbench", "Rifle fidget", "Breathe", "Stand"};
+    for (int s = 0; s < 8; ++s) std::snprintf(v.labels[s], sizeof(v.labels[s]), "%s", kLabels[s]);
+    v.filled = i == 3 ? 0x2B : 0xFF;
+    v.loops = 0x01 | 0x04 | 0x10 | 0x40 | 0x80;
+    v.page = 0;
+    v.pageCount = 2;
+    std::snprintf(v.pageName, sizeof(v.pageName), "Placeholders");
+    v.selected = i == 0 ? -1 : i == 1 ? 1 : i == 2 ? 6 : 3;
+    std::snprintf(v.center, sizeof(v.center), "%s", v.selected >= 0 ? kLabels[v.selected] : "NOTHING");
+    v.dirOn = v.selected >= 0;
+    if (v.dirOn) coop_emotes::SectorDirection(v.selected, 8, v.dirX, v.dirY);
+    v.padStyle = static_cast<uint8_t>(i % 3);
+    if (v.padStyle) {
+        std::snprintf(v.tabs, sizeof(v.tabs), "%c   PAGE 1/2   %c", kGlyphLb, kGlyphRb);
+        std::snprintf(v.hint, sizeof(v.hint), "%c SELECT   %c%c PAGE   LET GO PLAY   %c CANCEL", kGlyphR3, kGlyphLb, kGlyphRb, kGlyphB);
+    } else {
+        std::snprintf(v.tabs, sizeof(v.tabs), "Q   PAGE 1/2   E");
+        std::snprintf(v.hint, sizeof(v.hint), "MOUSE SELECT   Q/E PAGE   LET GO OF G PLAY   RMB CANCEL");
+    }
     return v;
 }
 
@@ -176,6 +207,22 @@ int main(int argc, char** argv) {
         }
         Check(overlay::blockFailures == 0, "CreateStateBlock(D3DSBT_ALL) works on the pure device");
         Check(overlay::fontBuilds >= 4, "one font per height");
+        // The emote wheel alone, at 16:9, ultrawide, 5:4 and 4K.
+        overlay::Hide();
+        const UINT wheelSizes[][2] = {{1920, 1080}, {3440, 1440}, {1280, 1024}, {3840, 2160}};
+        for (int i = 0; i < 4; ++i) {
+            fakeBackBuffer[0] = wheelSizes[i][0];
+            fakeBackBuffer[1] = wheelSizes[i][1];
+            overlay::PublishWheel(SampleWheel(i));
+            overlay::TakeEmoteWheel();
+            const LONG before = overlay::wheelFrames;
+            char name[64];
+            std::snprintf(name, sizeof(name), "\\emote_wheel_%ux%u.bmp", wheelSizes[i][0], wheelSizes[i][1]);
+            Check(Frame(pure, wheelSizes[i][0], wheelSizes[i][1], out + name) && overlay::wheelFrames == before + 1, name);
+        }
+        overlay::HideWheel();
+        overlay::TakeEmoteWheel();
+        overlay::Publish(SampleView());
         // Steady state at 1440p: the font exists, only the panel is drawn.
         fakeBackBuffer[0] = 2560;
         fakeBackBuffer[1] = 1440;

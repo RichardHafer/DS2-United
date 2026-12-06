@@ -62,6 +62,15 @@ void Event(const char*, ...) {}
 namespace hits {
 constexpr uint32_t kCodeEnd = 0x16A1000;
 }
+namespace phantom {
+volatile LONG spawning = 0, allowedOnClient = 0, keptOnHost = 0;
+bool Is(uint32_t) { return false; }
+}
+namespace roles {
+bool WatchingMachine(unsigned, DWORD) { return false; }
+bool SpectatingMachine(unsigned, DWORD) { return false; }
+}
+unsigned MachineOf(uint32_t) { return 0; }
 namespace guidfix {
 constexpr uint32_t kReflectableListRva = 0x1C5B744, kEntityReflectable = 0x5C;
 bool IsGhostEntity(uint32_t) { return false; }

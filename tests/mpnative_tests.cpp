@@ -84,6 +84,22 @@ static void Late() {
 }
 
 int main() {
+    Packet packet{};
+    packet.magic = kMagic; packet.version = kVersion; packet.kind = kOwn;
+    packet.count = 1; packet.round = 1; packet.token = 42; packet.entries[0] = Make(1, "client");
+    assert(ValidPacket(packet, 42, 1, false, true));
+    assert(!ValidPacket(packet, 43, 1, false, true));
+    assert(!ValidPacket(packet, 42, 2, false, true));
+    packet.kind = kRoster;
+    assert(!ValidPacket(packet, 42, 1, false, false));
+    packet.entries[0] = Make(0, "host");
+    assert(ValidPacket(packet, 42, 0, true, false));
+    assert(!ValidPacket(packet, 42, 0, false, false));
+    packet.count = 2; packet.entries[1] = packet.entries[0];
+    assert(!ValidPacket(packet, 42, 0, true, false));
+    packet.count = 1;
+    std::memset(packet.entries[0].name, 'X', sizeof(packet.entries[0].name));
+    assert(!ValidPacket(packet, 42, 0, true, false));
     Refs();
     Table();
     Teams();

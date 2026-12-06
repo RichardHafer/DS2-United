@@ -308,6 +308,7 @@ bool SwallowDeathMessage(uint32_t owner, uint32_t message) {
     }
     if (owner != dyingPlayer || (message != 0x20 && message != 0x1E)) return false;
     InterlockedIncrement(message == 0x20 ? &swallowed20 : &swallowed1E);
+    if (message == 0x20) respawn::DropKeyItems(owner);
     Line("death message %02X of %08X swallowed (%s)", message, owner, message == 0x20 ? "his items stay with him" : "no red death screen");
     return true;
 }

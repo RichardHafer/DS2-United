@@ -97,14 +97,13 @@ void LoadKills() {
     }
 }
 void SaveKills() {
-    const char* f = mpnative::profilePath.c_str();
     for (int i = 0; i < cp::kGunCount; ++i) {
         const LONG n = InterlockedCompareExchange(&kills[i], 0, 0);
         if (n == savedKills[i]) continue;
         char text[16];
         std::snprintf(text, sizeof(text), "%ld", n);
-        WritePrivateProfileStringA("WeaponKills", cp::kGuns[i].key, text, f);
-        savedKills[i] = n;
+        if (mpnative::WriteProfileValue("WeaponKills", cp::kGuns[i].key, text)) savedKills[i] = n;
+        else InterlockedExchange(&killsDirty, 1);
     }
 }
 
@@ -127,17 +126,28 @@ void AddXp(int32_t xp, const char* why) {
     ReleaseSRWLockExclusive(&bookLock);
 }
 void BookPending() {
+    static Booking pending{};
+    static bool hasPending = false;
+    static DWORD retryAt = 0;
+    const DWORD now = GetTickCount();
+    if (retryAt && static_cast<LONG>(now - retryAt) < 0) return;
     for (;;) {
-        Booking b{};
-        AcquireSRWLockExclusive(&bookLock);
-        const bool any = bookTail != bookHead;
-        if (any) b = book[bookTail++ % 16];
-        ReleaseSRWLockExclusive(&bookLock);
-        if (!any) return;
+        if (!hasPending) {
+            AcquireSRWLockExclusive(&bookLock);
+            hasPending = bookTail != bookHead;
+            if (hasPending) pending = book[bookTail++ % 16];
+            ReleaseSRWLockExclusive(&bookLock);
+        }
+        if (!hasPending) return;
+        const Booking b = pending;
         const unsigned before = coop_mpnative::LevelForXp(mpnative::profile.xp);
-        const uint64_t sum = static_cast<uint64_t>(mpnative::profile.xp) + static_cast<uint32_t>(b.xp);
-        mpnative::profile.xp = sum > 0xFFFFFFF0ull ? 0xFFFFFFF0u : static_cast<uint32_t>(sum);
-        mpnative::SaveProfile();
+        if (mpnative::AwardMatchXp(0, static_cast<uint32_t>(b.xp)) != coop_profile_store::AwardResult::Applied) {
+            if (!retryAt) notice::Enqueue("XP COULD NOT BE SAVED - CHECK PROFILE ACCESS");
+            retryAt = now + 3000;
+            return;
+        }
+        hasPending = false;
+        retryAt = 0;
         const unsigned after = coop_mpnative::LevelForXp(mpnative::profile.xp);
         InterlockedIncrement(&booked);
         InterlockedExchangeAdd(&bookedXp, b.xp);
@@ -232,6 +242,15 @@ int LocalGun(const void* damage, bool* local) {
     *local = true;
     uint32_t inflictor = 0;
     if (!Read(reinterpret_cast<uintptr_t>(damage) + 0x94, &inflictor, 4)) return -1;
+    // The Hand Cannon's hits carry the Contact Beam's inflictor bit (0x200), so its kills levelled the
+    // beam. With the Hand Cannon in hand a hit names no gun. Found and fixed by Vandal (SmurgBurglar).
+    uint32_t ref = 0, vt = 0;
+    if (Read(isaac + bot::kActiveItem, &ref, 4) && ref >= 0x10010 && Read(ref - 0x10, &vt, 4) &&
+        vt == static_cast<uint32_t>(base) + coop_shop::kGuns[coop_shop::kHandCannon].vtableRva) {
+        static volatile LONG cannonHits = 0;
+        if (InterlockedIncrement(&cannonHits) <= 5) gate::Event("progress: a Hand Cannon hit (inflictor %08X) counts for no weapon level", inflictor);
+        return -1;
+    }
     return cp::GunByInflictor(inflictor);
 }
 bool VictimCounts(uint32_t component, uint32_t* entity) {

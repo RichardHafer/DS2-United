@@ -291,13 +291,31 @@ inline int NearestRespawn(const ArenaPoints& p, const float* toward) {
 // Behind a locked door (user, 16.10.: enemies came from behind the mining hall's locked
 // door): within 6 m of a door that stays locked (its mark, else the door table) and on
 // the side the arena is not on. Doors whose side is unknown count for nothing.
+// 27.11. (stream report, ch10): a point up to 5 m from the walk counts as inside, so a spot
+// beside the door but behind its wall (over 6 m from the door's middle) got through. Shallow
+// points behind the door's plane count up to 8 m to either side, unless the walk itself was
+// there (an arena that wraps round the door).
+inline bool WalkedBehind(const Arena& a, const ds2arena::Door& d, const float* p) {
+    for (unsigned i = 0; i < a.walkCount; ++i) {
+        const float* w = a.walk[i];
+        const float wx = w[0] - d.pos[0], wz = w[2] - d.pos[2];
+        if ((wx * d.axis[0] + wz * d.axis[1]) * static_cast<float>(d.inside) >= -0.3f) continue;
+        const float dx = p[0] - w[0], dz = p[2] - w[2];
+        if (dx * dx + dz * dz <= 9.0f && std::fabs(p[1] - w[1]) <= 2.5f) return true;
+    }
+    return false;
+}
 inline bool BehindLockedDoor(const Arena& a, const ArenaPoints* points, const float* p) {
     for (unsigned i = 0; a.doors && i < a.doorCount; ++i) {
         const ds2arena::Door& d = a.doors[i];
         if (!d.inside || DoorRule(a, DoorMarkFor(points, d.guid), d.lock) != kDoorLocked) continue;
         const float dx = p[0] - d.pos[0], dz = p[2] - d.pos[2];
-        if (dx * dx + dz * dz > 36.0f || std::fabs(p[1] - d.pos[1]) > 3.0f) continue;
-        if ((dx * d.axis[0] + dz * d.axis[1]) * static_cast<float>(d.inside) < -0.3f) return true;
+        if (std::fabs(p[1] - d.pos[1]) > 3.0f) continue;
+        const float depth = (dx * d.axis[0] + dz * d.axis[1]) * static_cast<float>(d.inside);
+        if (depth >= -0.3f) continue;
+        if (dx * dx + dz * dz <= 36.0f) return true;
+        const float side = std::fabs(dx * d.axis[1] - dz * d.axis[0]);
+        if (depth > -6.0f && side <= 8.0f && !WalkedBehind(a, d, p)) return true;
     }
     return false;
 }

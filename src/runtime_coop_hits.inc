@@ -20,7 +20,10 @@
 // the same object on the other.
 namespace escalation { float BotHitFactor(const void* damage, uint32_t component); }   // runtime_coop_escalation.inc
 namespace bot { bool MortalNow(); }   // runtime_coop_bot.inc
+namespace versus { bool LoadingHold(); }
 namespace hits {
+volatile LONG loadingHealthBlocked = 0, loadingDirectBlocked = 0, loadingPropBlocked = 0;
+bool loadingHealthOnly = false;
 // 0x010BD030 with the usual base.
 constexpr uint32_t kDirectSendDamageRva = 0xCBD030;
 // A NetReflectable sits inside its Entity, and the pieces around it are all
@@ -280,6 +283,7 @@ __declspec(noinline) bool CallSetHealth(uint32_t component, float value) {
 // floor does (runtime_coop_bot.inc OnHealthApply).
 volatile LONG botHitsFloored = 0, botHitsRefused = 0, botHitLines = 0;
 void ApplyDamage(uint32_t entity, float amount, bool keepBotFloor = false) {
+    if (versus::LoadingHold()) { InterlockedIncrement(&loadingDirectBlocked); return; }
     if (!(amount > 0.0f) || amount > kMaxSingleHit) { InterlockedIncrement(&applyRefused); return; }
     const uint32_t component = FindHealthComponent(entity);
     if (!component) { InterlockedIncrement(&applyNoComponent); return; }
@@ -463,6 +467,45 @@ void Tick(DWORD now) {
     }
 }
 
+// A client's own loot from a partner's corpse ([Coop] ClientCorpseLoot). The dead NPC drops its
+// item on the first hit after death through DeadSpaceNPCSM's CHECK_DROP_ITEM (0x00FF08C0), which
+// needs interrupt flag 0x80 from RespondToDamage; a ghost's hit mostly goes to HandleGhostDamage
+// instead (Sentient::HandleEvents 0x00EE0E3D), so a client's stomp or shot on a corpse dropped
+// nothing, only a kinesis throw did (PlayerFireTKSM::LaunchNotify calls DropItem itself). The
+// local Isaac's hit on a ghost already at zero health now calls ItemDropListComponent::DropItem(1)
+// on that copy, with the checks of CHECK_DROP_ITEM: not dropped yet (+0x20 bit 31, which DropItem
+// sets), not a drop-on-death list (bit 0), not on an MP map's own rule. Every machine loots its
+// own copy, as a kinesis throw always did.
+uint32_t AttackerEntity(const void* damage);   // below
+bool clientLoot = true;
+constexpr uint32_t kDropListTypeRva = 0x1CAC71A, kDropItemRva = 0xCB44E0, kDropFlags = 0x20, kMpFlagsRva = 0x1C1C0A4;
+volatile LONG lootDrops = 0, lootDone = 0, lootNoList = 0, lootFaults = 0, lootLines = 0;
+uint32_t DropList(uint32_t entity) {
+    unsigned char type = 0, index = 0;
+    uint32_t types = 0, list = 0, component = 0, owner = 0;
+    if (!Read(base + kDropListTypeRva, &type, 1) || !type || !Read(entity + 0x44, &types, 4) || !types || !Read(entity + 0x48, &list, 4) || !list) return 0;
+    if (!Read(types + type + 0xC, &index, 1) || !Read(list + index * 4u, &component, 4) || !component) return 0;
+    return Read(component + 0x10, &owner, 4) && owner == entity ? component : 0;
+}
+void ClientLoot(uint32_t entity, const void* damage, float before) {
+    if (!clientLoot || before > 0.0f || IsHost() || AttackerEntity(damage) != LocalCampaignPlayer()) return;
+    const uint32_t list = DropList(entity);
+    uint32_t flags = 0, mp = 0;
+    uint8_t mpFlags = 0;
+    if (!list || !Read(list + kDropFlags, &flags, 4)) { InterlockedIncrement(&lootNoList); return; }
+    if ((flags & 0x80000000u) || (flags & 1u) || (Read(base + kMpFlagsRva, &mp, 4) && mp && Read(mp + 0x1C, &mpFlags, 1) && (mpFlags & 2))) {
+        InterlockedIncrement(&lootDone);
+        return;
+    }
+    __try {
+        reinterpret_cast<int(__thiscall*)(void*, int)>(base + kDropItemRva)(reinterpret_cast<void*>(static_cast<uintptr_t>(list)), 1);
+        InterlockedIncrement(&lootDrops);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&lootFaults);
+        return;
+    }
+    if (InterlockedIncrement(&lootLines) <= 20) gate::Event("coop_hits our hit on the partner's corpse %08X: its loot dropped here", entity);
+}
 // One health component took damage. Runs on both peers; only the one that does
 // not own the target has anything to say.
 void OnHealthDamage(uint32_t component, const void* damage, float before, float after) {
@@ -503,6 +546,7 @@ void OnHealthDamage(uint32_t component, const void* damage, float before, float 
         return;
     }
     if (Authoritative(proxy)) return;          // owned here: the engine broadcasts it itself
+    ClientLoot(entity, damage, before);
     if (!Read(static_cast<uint32_t>(reflectable + kSubKeyFromReflectable), &subKey, 4) || !subKey)
         return;
     Read(entity + kEntityGuid, guid, sizeof(guid));
@@ -542,6 +586,90 @@ bool LocalNpcHitsGhost(uint32_t component, const void* damage) {
     if (!attacker || !Read(attacker, &attackerVtable, 4)) return false;
     return npcs::LocalByVtable(attackerVtable) != nullptr || npcs::LocalNeutral(attackerVtable);
 }
+// The hooked HandleDamage (slot +0x2C) is only the gate: the caller applies the hit after it
+// (0x00EE0DB7: the gate, then the entity's +0x210 with the same DamageData). Putting the amount back
+// right after the gate meant no factor ever reached a health, and the health never moved between
+// before and after, so no kill was seen (kill_credits=0). Found and fixed by Vandal (SmurgBurglar)
+// in his fork. Now a scaled amount stays for the hit and goes back at the next gate call on the
+// same DamageData (an explosion hands it to the next body) or on the game thread's next tick, and
+// every outer hit is looked at again on that tick: the health it has then is the hit's "after".
+struct ScaledHit { uintptr_t at; float original, scaled; uint32_t vtable; };
+ScaledHit scaledHits[32];
+unsigned scaledCount = 0;
+DWORD gameThreadId = 0;
+volatile LONG scaledKept = 0, scaledRestored = 0, scaledDropped = 0, scaledNow = 0, laterHits = 0, laterChanged = 0, laterFull = 0;
+void RestoreScaled(uintptr_t at) {
+    for (unsigned i = 0; i < scaledCount;) {
+        if (scaledHits[i].at != at) { ++i; continue; }
+        float now = 0.0f;
+        if (Read(at + 0x50, &now, 4) && now == scaledHits[i].scaled) WriteBytes(at + 0x50, &scaledHits[i].original, 4);
+        InterlockedIncrement(&scaledRestored);
+        scaledHits[i] = scaledHits[--scaledCount];
+    }
+}
+struct LaterHit { uint32_t component; float before; unsigned char damage[0xC0]; };
+LaterHit laterHitList[48];
+unsigned laterCount = 0;
+volatile LONG laterReports = 0;
+// One hit's health change, for the partners (OnHealthDamage) or the necro's death watch.
+void Measured(uint32_t component, const void* damage, float before, float after) {
+    __try {
+        if (enabled) {
+            OnHealthDamage(component, damage, before, after);
+        } else if (after < before) {
+            uint32_t entity = 0;
+            if (Read(component + kComponentOwner, &entity, 4) && entity) necro::OnBodyHealth(entity, after);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&faults);
+    }
+}
+// Game thread, each tick (runtime_coop.inc, next to phasing::Tick).
+void AfterHits() {
+    gameThreadId = GetCurrentThreadId();
+    const NT_TIB* tib = reinterpret_cast<const NT_TIB*>(NtCurrentTeb());
+    const uintptr_t stackLo = reinterpret_cast<uintptr_t>(tib->StackLimit), stackHi = reinterpret_cast<uintptr_t>(tib->StackBase);
+    volatile int here = 0;
+    const uintptr_t sp = reinterpret_cast<uintptr_t>(&here);
+    for (unsigned i = 0; i < scaledCount; ++i) {
+        const ScaledHit& h = scaledHits[i];
+        float now = 0.0f;
+        if (h.at >= stackLo && h.at < stackHi) {
+            if (h.at < sp) { InterlockedIncrement(&scaledDropped); continue; }   // a dead frame below ours
+            if (Read(h.at + 0x50, &now, 4) && now == h.scaled) WriteBytes(h.at + 0x50, &h.original, 4);
+        } else {
+            uint32_t vt = 0;
+            if (Read(h.at, &vt, 4) && vt == h.vtable && Read(h.at + 0x50, &now, 4) && now == h.scaled) WriteBytes(h.at + 0x50, &h.original, 4);
+        }
+        InterlockedIncrement(&scaledRestored);
+    }
+    scaledCount = 0;
+    for (unsigned i = 0; i < laterCount; ++i) {
+        const LaterHit& h = laterHitList[i];
+        float now = 0.0f;
+        if (!Read(h.component + kHealthCurrent, &now, 4) || !std::isfinite(now)) continue;
+        InterlockedIncrement(&laterHits);
+        // Several hits on one body in a frame: each one's "after" is the next one's "before" (read at
+        // its gate, once this one had landed); the last one's is the health now.
+        float after = now;
+        for (unsigned j = i + 1; j < laterCount; ++j)
+            if (laterHitList[j].component == h.component) { after = laterHitList[j].before; break; }
+        if ((enabled || bodyWatch) && (after != h.before || !(after > 0.0f))) {
+            InterlockedIncrement(&laterReports);
+            Measured(h.component, h.damage, h.before, after);
+        }
+        if (now == h.before) continue;
+        InterlockedIncrement(&laterChanged);
+        __try {
+            progress::OnHit(h.damage, h.component, h.before, now);   // weapon kill credit
+            scoreboard::OnHit(h.damage, h.component, h.before, now); // the game over table
+            voices::OnHit(h.damage, h.component, h.before, now);     // three kills in a row
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            InterlockedIncrement(&faults);
+        }
+    }
+    laterCount = 0;
+}
 // Slot +0x2C is the damage gate, bool ShouldHandleDamage(DamageData const&)
 // (PDB; the caller at 0x00EE0DB9 tests al and drops the hit on 0). Until 06.10.
 // these detours were void and handed back whatever eax held: with the bots
@@ -552,6 +680,8 @@ bool LocalNpcHitsGhost(uint32_t component, const void* damage) {
 thread_local int healthDepth = 0;
 __declspec(noinline) bool HealthDamageThunk(safetyhook::InlineHook& hook, void* component,
                                             const void* damage) {
+    if (versus::LoadingHold()) { InterlockedIncrement(&loadingHealthBlocked); return false; }
+    if (loadingHealthOnly && !enabled && !bodyWatch) return hook.thiscall<bool>(component, damage);
     float before = 0.0f, after = 0.0f;
     const uint32_t object = reinterpret_cast<uint32_t>(component);
     if (enabled && LocalNpcHitsGhost(object, damage)) {
@@ -560,10 +690,11 @@ __declspec(noinline) bool HealthDamageThunk(safetyhook::InlineHook& hook, void* 
         return hook.thiscall<bool>(component, damage);
     }
     const bool readBefore = Read(object + kHealthCurrent, &before, 4);
-    // the survival escalation: a companion bot's hit counts less (outer call only;
-    // the amount is put back, an explosion hands the same data to the next body)
+    // the survival escalation: a companion bot's hit counts less (outer call only)
     float amount = 0.0f;
     bool scaled = false;
+    const bool gameThread = gameThreadId && GetCurrentThreadId() == gameThreadId;
+    if (!healthDepth && gameThread) RestoreScaled(reinterpret_cast<uintptr_t>(damage));   // the next body starts from the original
     if (!healthDepth) {
         // and the local Isaac's gun by its weapon level (runtime_coop_progress.inc)
         const float factor = escalation::BotHitFactor(damage, object) * progress::HitFactor(damage, object);
@@ -575,28 +706,36 @@ __declspec(noinline) bool HealthDamageThunk(safetyhook::InlineHook& hook, void* 
     ++healthDepth;
     const bool handled = hook.thiscall<bool>(component, damage);
     --healthDepth;
-    if (scaled) WriteBytes(reinterpret_cast<uintptr_t>(damage) + 0x50, &amount, 4);
+    if (scaled) {
+        float less = 0.0f;
+        uint32_t vt = 0;
+        Read(reinterpret_cast<uintptr_t>(damage) + 0x50, &less, 4);
+        Read(reinterpret_cast<uintptr_t>(damage), &vt, 4);
+        if (handled && gameThread && scaledCount < std::size(scaledHits)) {
+            scaledHits[scaledCount++] = ScaledHit{reinterpret_cast<uintptr_t>(damage), amount, less, vt};
+            InterlockedIncrement(&scaledKept);
+        } else {
+            WriteBytes(reinterpret_cast<uintptr_t>(damage) + 0x50, &amount, 4);
+            InterlockedIncrement(&scaledNow);
+        }
+    }
     if (!handled) InterlockedIncrement(&gateRefused);
-    if (readBefore && !healthDepth) {
-        float now = 0.0f;
-        if (Read(object + kHealthCurrent, &now, 4)) {
-            progress::OnHit(damage, object, before, now);   // weapon kill credit
-            voices::OnHit(damage, object, before, now);     // three kills in a row
+    bool deferred = false;
+    if (readBefore && !healthDepth && handled && gameThread) {
+        if (laterCount < std::size(laterHitList)) {
+            LaterHit& h = laterHitList[laterCount++];
+            h.component = object;
+            h.before = before;
+            if (!Read(reinterpret_cast<uintptr_t>(damage), h.damage, sizeof(h.damage))) std::memset(h.damage, 0, sizeof(h.damage));
+            deferred = true;
+        } else {
+            InterlockedIncrement(&laterFull);
         }
     }
-    if (!(enabled || bodyWatch) || !readBefore || healthDepth) return handled;
-    __try {
-        if (Read(object + kHealthCurrent, &after, 4)) {
-            if (enabled) {
-                OnHealthDamage(object, damage, before, after);
-            } else if (after < before) {
-                uint32_t entity = 0;
-                if (Read(object + kComponentOwner, &entity, 4) && entity) necro::OnBodyHealth(entity, after);
-            }
-        }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        InterlockedIncrement(&faults);
-    }
+    // A hit that lands is measured on the next tick (AfterHits). Here only what the gate refused,
+    // a hit off the game thread or one the full list could not take.
+    if (!(enabled || bodyWatch) || !readBefore || healthDepth || deferred) return handled;
+    if (Read(object + kHealthCurrent, &after, 4)) Measured(object, damage, before, after);
     return handled;
 }
 
@@ -793,6 +932,7 @@ bool GhostAttacker(const void* damage) {
 volatile LONG propGhostHitsKept = 0;
 
 void __fastcall OnProcessDamage(void* self, void*, void* damage, bool reflected) {
+    if (versus::LoadingHold()) { InterlockedIncrement(&loadingPropBlocked); return; }
     const uint32_t damageable = reinterpret_cast<uint32_t>(self);
     float before = 0.0f;
     bool measure = propHits && enabled && !reflected && Read(damageable + kDamageableHealth, &before, 4) && before > 0.0f;
@@ -967,6 +1107,20 @@ bool InstallBodyWatch(FILE* log) {
     return bodyWatch;
 }
 
+bool LoadingDamageHooksReady() { return damageHookHc && damageHookDhc && propHook; }
+bool EnsureLoadingDamageHooks(FILE* log) {
+    if (!damageHookHc && !damageHookDhc && !enabled && !bodyWatch) loadingHealthOnly = true;
+    const bool health = InstallHealthHooks(log, "Versus loading guard unavailable");
+    if (!propHook) {
+        static const unsigned char bytes[] = {0x56,0x8B,0xF1,0xF6,0x46,0x04,0x01,0x0F,0x85};
+        hook_site::Install(log, "versus loading ProcessDamage", base + kProcessDamageRva, bytes, sizeof(bytes),
+                           reinterpret_cast<void*>(OnProcessDamage), propHook);
+    }
+    std::fprintf(log, "versus loading damage hooks: HC %d DHC %d prop %d; ApplyHits %d WorldPropHits %d unchanged\n",
+                 damageHookHc ? 1 : 0, damageHookDhc ? 1 : 0, propHook ? 1 : 0, applyHits ? 1 : 0, propHits ? 1 : 0);
+    return health && LoadingDamageHooksReady();
+}
+
 bool Install(FILE* log) {
     if (!enabled) return true;
     // push ebp / mov ebp,esp / and esp,0xF8 / sub esp,0xB4 / push ebx / push esi
@@ -1075,6 +1229,14 @@ bool Install(FILE* log) {
 void WriteDiagnostics(FILE* log) {
     static LONG last = -1;
     if (!enabled) return;
+    {
+        static LONG lastLoot = -1;
+        const LONG lootNow = lootDrops + lootDone * 3 + lootNoList * 7 + lootFaults * 11;
+        if (lootNow != lastLoot) {
+            lastLoot = lootNow;
+            std::fprintf(log, "coop_hits client corpse loot dropped=%ld already=%ld no_list=%ld faults=%ld\n", lootDrops, lootDone, lootNoList, lootFaults);
+        }
+    }
     if (kongShared) {
         static LONG lastKong = -1;
         const LONG kongTotal = kongHits + kongReceived + kongReraised + kongGhostZeroed + kongFaults;
@@ -1133,6 +1295,11 @@ void WriteDiagnostics(FILE* log) {
     std::fprintf(log, "coop_hits local_npc_on_ghost_zeroed=%ld damage_gate_refused=%ld (the game's own no to a hit, passed on) watcher_hits_kept=%ld\n",
                  InterlockedCompareExchange(&localOnGhostZeroed, 0, 0), InterlockedCompareExchange(&gateRefused, 0, 0),
                  InterlockedCompareExchange(&watcherHitsKept, 0, 0));
+    std::fprintf(log, "coop_hits scaled amounts kept_for_the_hit=%ld put_back=%ld dead_frames=%ld put_back_at_once=%ld | hits looked_at_later=%ld health_moved=%ld measured_for_partners=%ld list_full=%ld\n",
+                 InterlockedCompareExchange(&scaledKept, 0, 0), InterlockedCompareExchange(&scaledRestored, 0, 0),
+                 InterlockedCompareExchange(&scaledDropped, 0, 0), InterlockedCompareExchange(&scaledNow, 0, 0),
+                 InterlockedCompareExchange(&laterHits, 0, 0), InterlockedCompareExchange(&laterChanged, 0, 0),
+                 InterlockedCompareExchange(&laterReports, 0, 0), InterlockedCompareExchange(&laterFull, 0, 0));
     std::fprintf(log, "coop_hits lag copies_sent=%ld copies_overwritten=%ld clamped_reports=%ld not_owner=%ld world_proxy_target=%ld | partner hits on our bots refused=%ld floored=%ld\n",
                  InterlockedCompareExchange(&copiesSent, 0, 0), InterlockedCompareExchange(&repeatsOverwritten, 0, 0),
                  InterlockedCompareExchange(&clampedReports, 0, 0), InterlockedCompareExchange(&notOwner, 0, 0),

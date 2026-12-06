@@ -106,7 +106,7 @@ void LogStatus(DWORD now) {
         char ip[20];
         bool connectedTnl = false;
         if (peer.Addressable() && ntohs(peer.port) > kDataPortOffset)
-            connectedTnl = reghost::AnyConnectionTo(peer.ip, ntohs(peer.port) - kDataPortOffset);
+            connectedTnl = reghost::ConnectionTo(peer.ip, ntohs(peer.port) - kDataPortOffset) != 0;
         if (peer.relayed) ++relayedOnly; else ++direct;
         if (connectedTnl) ++tnl;
         if (used < sizeof(line) - 60)
@@ -158,13 +158,13 @@ void Tick(DWORD now) {
         addr.sin_family = AF_INET;
         addr.sin_addr.s_addr = to.ip;
         addr.sin_port = to.port;
-        if (::sendto(dataSock, reinterpret_cast<const char*>(&out), sizeof(out), 0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == sizeof(out))
+        if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&out), sizeof(out), 0, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == sizeof(out))
             InterlockedIncrement(&sent);
     }
 }
 
 // Receive loop, game thread. False when the bytes are not ours.
-bool OnBytes(const void* data, int size, unsigned slot, DWORD now) {
+bool OnBytes(const void* data, int size, unsigned slot, DWORD) {
     if (size != static_cast<int>(sizeof(Packet))) return false;
     Packet p{};
     std::memcpy(&p, data, sizeof(p));
@@ -183,14 +183,17 @@ bool OnBytes(const void* data, int size, unsigned slot, DWORD now) {
         unsigned added = 0;
         for (unsigned i = 0; i < p.count; ++i) {
             const Entry& e = p.entries[i];
-            if (!e.machine || e.machine == machineIndex || !e.ip || !e.gamePort) continue;
+            if (!e.machine || e.machine >= coop_peers::kMaxPeers || e.machine == machineIndex || !e.ip || !e.gamePort ||
+                e.gamePort > 65535 - kDataPortOffset) continue;
             const uint16_t dataPort = htons(static_cast<u_short>(e.gamePort + kDataPortOffset));
             bool dialled = false;
             for (unsigned d = 0; d < dialledCount; ++d) dialled |= dialledIps[d] == e.ip && dialledPorts[d] == e.gamePort;
-            if (dialled && peerTable.Find(e.ip, dataPort)) continue;
+            if (auto* peer = peerTable.Find(e.ip, dataPort)) {
+                if (!peerTable.BindMachine(*peer, e.machine, machineIndex)) { InterlockedIncrement(&ignored); continue; }
+                if (dialled) continue;
+            }
             const unsigned before = dialledCount;
-            AddDial(e.ip, e.gamePort);
-            if (!peerTable.Find(e.ip, dataPort)) peerTable.Configure(e.ip, dataPort, static_cast<uint32_t>(now));
+            AddDial(e.ip, e.gamePort, e.machine);
             char ip[20];
             gate::Event("mesh: the host's table (serial %u) names machine %u at %s:%u, token %08X: %s (%u dialled)", p.serial, e.machine, Ip(e.ip, ip), e.gamePort, e.token,
                         dialledCount > before ? "dialled" : dialledCount >= kMaxDialled ? "NOT dialled, the dial list is full" : "side channel opened", dialledCount);

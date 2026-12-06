@@ -301,9 +301,36 @@ int __fastcall OnZoneWorldAdd(void* world, void*, void* render) {
     return zoneWorldAddHook.thiscall<int>(world, render);
 }
 
+// The Divider's attack variant record (vt+0x240, 0x012CB380, thiscall, no arguments): the variant at
+// +0x920 (0 to 3) is picked from the limbs the Divider still has, 4 meaning none fits, and for 4 the
+// record is null. The attack state (0x00FFCD10) copies it unchecked and reads through null at
+// 0x00FFCDB5. Found and fixed by Vandal (SmurgBurglar) in his fork (crash 8560, a Divider of a
+// survival wave): the first variant's record is given instead.
+constexpr uint32_t kDividerVariantRva = 0xECB380;
+safetyhook::InlineHook dividerVariantHook;
+bool dividerGuard = false;
+volatile LONG dividerNulls = 0, dividerLines = 0;
+uint32_t __fastcall OnDividerVariant(void* self, void*) {
+    const uint32_t record = dividerVariantHook.thiscall<uint32_t>(self);
+    const uint32_t d = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self));
+    if (record || !d) return record;
+    InterlockedIncrement(&dividerNulls);
+    if (InterlockedIncrement(&dividerLines) <= 20) {
+        int32_t variant = -1;
+        Read(d + 0x920, &variant, 4);
+        gate::Event("coop_crashguards Divider %08X has no attack variant (+0x920 = %d): its first variant's record given instead of null (the crash at 0x00FFCDB5)",
+                    d, variant);
+    }
+    return d + 0x880;
+}
+
 void Install(FILE* log, const std::string& ini) {
     enabled = GetPrivateProfileIntA("Coop", "CrashGuards", 1, ini.c_str()) != 0;
     if (enabled) {
+        // xor eax,eax / test byte [ecx+0x94C],1
+        static const unsigned char kDividerVariant[] = {0x33, 0xC0, 0xF6, 0x81, 0x4C, 0x09, 0x00, 0x00, 0x01};
+        dividerGuard = hook_site::Install(log, "coop_crashguards Divider attack variant record", base + kDividerVariantRva, kDividerVariant,
+                                          sizeof(kDividerVariant), reinterpret_cast<void*>(OnDividerVariant), dividerVariantHook);
         // push esi / mov esi,[ecx+60h] / xor eax,eax / push edi / mov edi,[esp+0Ch] / test esi,esi
         static const unsigned char kZoneWorldAdd[] = {0x56, 0x8B, 0x71, 0x60, 0x33, 0xC0, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x85, 0xF6};
         zoneWorldGuard = hook_site::Install(log, "coop_crashguards ZoneWorld::Add", base + kZoneWorldAddRva, kZoneWorldAdd, sizeof(kZoneWorldAdd),
@@ -360,6 +387,7 @@ void Install(FILE* log, const std::string& ini) {
                  ventFlagInstalled ? 1 : 0);
     std::fprintf(log, "coop_crashguards attacker_list=%d (a Player's waiting attackers and attack slots stay at %u together; the engine checks only the list)\n",
                  attackerGuard ? 1 : 0, kAttackerRoom);
+    std::fprintf(log, "coop_crashguards divider_variant=%d (a Divider with no attack variant gets its first one instead of a null record)\n", dividerGuard ? 1 : 0);
 }
 void WriteDiagnostics(FILE* log) {
     if (!enabled) return;
@@ -380,6 +408,14 @@ void WriteDiagnostics(FILE* log) {
             std::fprintf(log, "coop_crashguards attackers registered=%ld refused_list_full=%ld peak_on_one_player=%ld of %u\n",
                          InterlockedCompareExchange(&attackersRegistered, 0, 0), InterlockedCompareExchange(&attackersRefused, 0, 0),
                          InterlockedCompareExchange(&attackerPeak, 0, 0), kAttackerRoom);
+        }
+    }
+    {
+        static LONG lastDivider = 0;
+        const LONG d = InterlockedCompareExchange(&dividerNulls, 0, 0);
+        if (d != lastDivider) {
+            lastDivider = d;
+            std::fprintf(log, "coop_crashguards divider attack variants given instead of null=%ld\n", d);
         }
     }
     {

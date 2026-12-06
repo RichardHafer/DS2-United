@@ -1438,11 +1438,23 @@ bool HoldForLift(uint32_t manager, DWORD now, bool& fromHost) {
 // Such a target now goes straight to its MultiManager listeners; their own targets are
 // filtered as a relay's again, so no spawner or stream set is reached through them.
 bool splitDropped = true;
-struct Split { uint32_t hash; DWORD due; bool fromHost; };
+struct Split { uint32_t hash; DWORD due; bool fromHost; uint64_t versusMatch; uint8_t versusRound; };
 Split splits[16]{};
 unsigned splitCount = 0;
 volatile LONG splitDelivered = 0, splitManagers = 0, splitOther = 0, splitQueued = 0, splitFull = 0, splitFaults = 0, splitNone = 0;
-unsigned DeliverToManagers(uint32_t hash, bool fromHost, DWORD now) {
+bool DeliverObjectiveListener(uint32_t hash,uint32_t object) {
+    if(!ghosttrigger::sendHook||!gate::Registered(hash))return false;
+    unsigned char raw[kMessageCopy]{};
+    std::memcpy(raw,&hash,4);
+    bool ok=false;
+    ++gate::mirroring;
+    __try { ghosttrigger::sendHook.ccall<int>(raw,reinterpret_cast<void*>(object),0);ok=true; }
+    __except(EXCEPTION_EXECUTE_HANDLER) { InterlockedIncrement(&splitFaults); }
+    --gate::mirroring;
+    return ok;
+}
+unsigned DeliverToManagers(uint32_t hash, bool fromHost, DWORD now,uint64_t versusMatch,uint8_t versusRound) {
+    versus_spawns::RestoreListeners(hash,versusMatch,versusRound);
     uint32_t objects[16], vtables[16];
     const unsigned n = gate::Listeners(hash, objects, vtables, 16);
     unsigned char raw[kMessageCopy]{};
@@ -1466,14 +1478,16 @@ unsigned DeliverToManagers(uint32_t hash, bool fromHost, DWORD now) {
 }
 void SplitTarget(uint32_t hash, float delay, bool fromHost, DWORD now) {
     const DWORD wait = delay > 0.0f && delay < 600.0f ? static_cast<DWORD>(delay * 1000.0f) : 0;
+    uint64_t versusMatch=0;uint8_t versusRound=0;
+    if(!versus_spawns::ListenerEpoch(hash,versusMatch,versusRound)){versusMatch=0;versusRound=0;}
     if (!wait) {
-        const unsigned delivered = DeliverToManagers(hash, fromHost, now);
+        const unsigned delivered = DeliverToManagers(hash, fromHost, now,versusMatch,versusRound);
         if (delivered && InterlockedIncrement(&mmLines) <= 400)
             gate::Event("coop_mirror dropped target %08X (%s) delivered to %u MultiManager listener(s) only", hash, coop_names::Name(hash), delivered);
         return;
     }
     if (splitCount >= std::size(splits)) { InterlockedIncrement(&splitFull); return; }
-    splits[splitCount++] = Split{hash, now + wait, fromHost};
+    splits[splitCount++] = Split{hash, now + wait, fromHost,versusMatch,versusRound};
     InterlockedIncrement(&splitQueued);
 }
 void SplitTick(DWORD now) {
@@ -1482,7 +1496,11 @@ void SplitTick(DWORD now) {
         const Split s = splits[i];
         splits[i] = splits[--splitCount];
         if (!inLevel) continue;
-        const unsigned delivered = DeliverToManagers(s.hash, s.fromHost, now);
+        if(s.versusMatch){
+            uint64_t match=0;uint8_t round=0;
+            if(!versus_spawns::ListenerEpoch(s.hash,match,round)||match!=s.versusMatch||round!=s.versusRound)continue;
+        }
+        const unsigned delivered = DeliverToManagers(s.hash, s.fromHost, now,s.versusMatch,s.versusRound);
         if (InterlockedIncrement(&mmLines) <= 400)
             gate::Event("coop_mirror delayed dropped target %08X (%s) delivered to %u MultiManager listener(s) only", s.hash, coop_names::Name(s.hash), delivered);
     }
@@ -1797,6 +1815,7 @@ uint32_t SenderObject(const void* message) {
 }
 bool OnLocalDispatch(uint32_t hash, const void* message, int flags, const char*) {
     if (!installed || !enabled) return false;
+    if (versus_spawns::LocalCompletion(hash)) return false;
     InterlockedIncrement(&offered);
     if (scenechain::Owns(hash)) return HoldGroupStep(hash, message, flags);
     // a Dementia phantom's own messages (its death, sent by its health component) stay on this machine
@@ -1890,7 +1909,7 @@ bool OnLocalDispatch(uint32_t hash, const void* message, int flags, const char*)
             }
         }
     }
-    if ((neutralSpawns || propSpawns) && gate::mirroring == 0 && gate::replaying == 0) {
+    if ((neutralSpawns || propSpawns) && gate::mirroring == 0 && gate::replaying == 0 && !versus_spawns::OwnsScenePropHash(hash)) {
         const uint32_t spawner = gate::ListenerWithVtable(hash, base + kFuncSpawnVtableRva);
         uint32_t attributes = 0, max = 0;
         if (spawner && Read(spawner + kFuncSpawnAttributes, &attributes, 4) && attributes) {
@@ -1926,7 +1945,7 @@ bool OnLocalDispatch(uint32_t hash, const void* message, int flags, const char*)
                     gate::Event("coop_mirror spawn request %08X (%s) near a scene not shared: class=%d max=%d", hash, coop_names::Name(hash), cls, static_cast<int>(max));
         }
     }
-    if (propSpawns && gate::mirroring == 0 && gate::replaying == 0 && IsPropRequest(hash)) {
+    if (propSpawns && gate::mirroring == 0 && gate::replaying == 0 && IsPropRequest(hash) && !versus_spawns::OwnsScenePropHash(hash)) {
         InterlockedIncrement(&propSent);
         gate::Event("coop_mirror scene prop request %08X (%s) sent", hash, coop_names::Name(hash));
         SendLocal(hash, message, flags);
@@ -2897,7 +2916,7 @@ void SendToSlot(unsigned slot, const Packet& p) {
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = peer.ip;
     to.sin_port = peer.port;
-    if (::sendto(dataSock, reinterpret_cast<const char*>(&p), sizeof(p), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(p))
+    if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&p), sizeof(p), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(p))
         traffic::Note(&p, sizeof(p), 1);
 }
 

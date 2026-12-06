@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include "generated_checkpoints.h"
+#include "coop_bot_death.h"
 
 namespace coop_debug {
 using ds2checkpoints::kChapterCount;
@@ -23,13 +24,13 @@ inline const char* TabName(int t) {
 // --- the HOST tab: the director's tools, then the ones every machine applies ---
 enum HostRow : int {
     kStartRun, kJumpWave, kEndWave, kSpawnEnemy, kHoldDirector, kMaxAlive, kRestartRun, kKillAll,
-    kHealAll, kReviveAll, kSupplyAll, kCreditsAll, kGatherAll, kGodAll, kRestartCheckpoint, kHostRowCount
+    kHealAll, kReviveAll, kSupplyAll, kCreditsAll, kGatherAll, kGodAll, kRestartCheckpoint, kBotsCanDie, kBotRespawnTime, kHostRowCount
 };
 inline const char* HostRowName(int r) {
     static const char* const kNames[kHostRowCount] = {
         "Start the run now", "Jump to wave", "End this wave / skip the break", "Spawn next", "Director hold", "Max alive", "Restart the run",
         "Kill all enemies", "Heal everyone", "Respawn the downed now", "Supply drop for everyone", "Credits for everyone", "Everyone to me",
-        "God mode for everyone", "Restart at the checkpoint"};
+        "God mode for everyone", "Restart at the checkpoint", "Bots can die (campaign)", "Bot respawn time (campaign)"};
     return r >= 0 && r < kHostRowCount ? kNames[r] : "?";
 }
 // The director's half goes through DS2Survival_Admin; the rest is applied on every machine.
@@ -37,9 +38,10 @@ inline bool HostRowIsDirector(int r) { return r >= kStartRun && r <= kRestartRun
 inline bool HostRowIsEveryone(int r) { return r >= kHealAll && r <= kGodAll; }
 inline bool HostRowNeedsConfirm(int r) { return r == kJumpWave || r == kRestartRun || r == kKillAll || r == kRestartCheckpoint; }
 // The rows Q/E change instead of paging.
-inline bool HostRowHasValue(int r) { return r == kJumpWave || r == kSpawnEnemy || r == kMaxAlive; }
+inline bool HostRowHasValue(int r) { return r == kJumpWave || r == kSpawnEnemy || r == kMaxAlive || r == kBotRespawnTime; }
 struct HostValues {
     int wave = 5, family = 0, maxAlive = 0;
+    int botRespawnS = 0;   // 0 until edited: the row shows the time in use
 };
 // Q/E on a value row; `families` is how many kinds the director offers.
 inline void StepHostValue(HostValues& v, int row, int d, int families) {
@@ -53,6 +55,8 @@ inline void StepHostValue(HostValues& v, int row, int d, int families) {
         v.maxAlive += d;
         if (v.maxAlive < 0) v.maxAlive = 0;
         if (v.maxAlive > 40) v.maxAlive = 40;
+    } else if (row == kBotRespawnTime) {
+        v.botRespawnS = coop_bot_death::StepRespawnS(v.botRespawnS, d);
     }
 }
 // The wire commands of the tools every machine applies (SVNT kind 12).

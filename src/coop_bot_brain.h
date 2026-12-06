@@ -33,7 +33,7 @@ inline Vec3 FromYaw(float yaw) { return {std::sin(yaw), 0.0f, std::cos(yaw)}; }
 constexpr int kMaxEnemies = 16, kMaxLimbs = 4, kMaxItems = 16, kGunSlots = 4, kMaxPlayers = 8, kMaxMates = 3, kMaxLoot = 12;
 
 enum class LimbKind : uint8_t { Arm, Leg };
-enum class Gun : uint8_t { None, PlasmaCutter, LineGun, Javelin, PulseRifle, Ripper, Detonator, SeekerRifle, Flamethrower, ForceGun, ContactBeam, Other };
+enum class Gun : uint8_t { None, PlasmaCutter, LineGun, Javelin, PulseRifle, Ripper, Detonator, SeekerRifle, Flamethrower, ForceGun, ContactBeam, RivetGun, Other };
 
 // One weapon slot of the bot's Isaac. Rounds -1 = unknown.
 struct GunSlot {
@@ -367,6 +367,10 @@ struct Tuning {
     float aimLeadMaxSpeed = 8.0f;   // m/s: faster aim point motion is not believed
     float spearSpeed = 90.0f, ripperThrowSpeed = 35.0f;   // m/s: lead moving targets by the flight time
     uint32_t fireIntervalMs = 450;
+    // Rivet Gun (global_assets RivetGun: UseRate 0.2 s; alt fire "Simultaneous Shrapnel", five
+    // rivets at once): limbs at the gun's own rate, the shrapnel on whatever is close.
+    uint32_t rivetFireIntervalMs = 220, rivetShrapnelCooldownMs = 450;
+    float rivetShrapnelRange = 5.0f, rivetShrapnelBurst = 2.5f;
     float healBelow = 0.6f;
     uint32_t healCooldownMs = 4000;
     float stasisMinEnergy = 0.25f;
@@ -454,6 +458,11 @@ struct Tuning {
     float flameRange = 5.0f, flameBlastMin = 3.5f, flameBlastMax = 8.0f, flameBlastSpeed = 12.0f;
     int flameBlastFuel = 25;
     uint32_t flameBlastCooldownMs = 2500;
+    // Once lit the stream is held at least flameHoldMs and kept while the aim stays within
+    // flameKeepDeg: a hold that followed the 8 degree aim test frame by frame flickered and
+    // restarted the gun's ignition sound many times a second.
+    uint32_t flameHoldMs = 400;
+    float flameKeepDeg = 25.0f;
     // Force gun: primary a fresh press 1.1 s apart (a shove, next to no damage); the
     // alt a 100 m/s bolt that leaves after the wind-up animation along the aim of
     // that moment, so the aim stays on the target meanwhile.
@@ -889,7 +898,17 @@ public:
         }
         if (tune.partnerPose && p.squadIndex <= 1) PartnerPose(p, c);
         else Loiter(p, c);
-        if (alert && !c.move) { c.aim = true; ++alertFrames; }   // standing, the gun is up
+        if (alert && !c.move) {
+            // standing, the gun is up and points away from the leader: the idle look picks the
+            // leader or a mate now and then, and a raised gun must never follow it (an enemy
+            // behind a wall is not turned to either, 08.10.)
+            c.aim = true;
+            c.look = true;
+            Vec3 to = {p.self.x - p.leader.x, 0.0f, p.self.z - p.leader.z};
+            if (Length(to) < 0.5f) to = FromYaw(p.leaderYaw);
+            c.lookAt = Add(p.self, Add(Scale(FromYaw(std::atan2(to.x, to.z)), 6.0f), {0.0f, 1.3f, 0.0f}));
+            ++alertFrames;
+        }
         return c;
     }
 
@@ -933,7 +952,7 @@ public:
 
 private:
     enum class Plan : uint8_t { Held, Cutter, Line, Mine, Javelin, Pulse, Grenade, RipperHold, RipperThrow, Seeker, Detonator, Flame, FlameBlast,
-                                ForcePush, ForceBeam, ContactCharge, ContactSlam, GrenadeFeet, DetonatorClose };
+                                ForcePush, ForceBeam, ContactCharge, ContactSlam, GrenadeFeet, DetonatorClose, Rivet, RivetShrapnel };
     uint32_t rng_;
     uint32_t lastStomp_ = 0;
     uint32_t lastHeal_ = 0, lastMelee_ = 0, nextMeleeGap_ = 3500, lastFire_ = 0, lastStasis_ = 0, lastReload_ = 0, lastUse_ = 0;
@@ -942,7 +961,8 @@ private:
     Vec3 limbOffset_;   // the limb aimed at, from the enemy's feet
     uint32_t lastMine_ = 0, lastRotate_ = 0, shockedFor_ = 0, planSince_ = 0;
     uint32_t stasisAimId_ = 0, stasisAimSince_ = 0, stasisSkipId_ = 0, stasisSkipUntil_ = 0;
-    uint32_t lastGrenade_ = 0, lastDetonator_ = 0, lastFlameBlast_ = 0, lastPush_ = 0, lastSlam_ = 0, lastAlt_ = 0, lastZoom_ = 0;
+    uint32_t flameHoldUntil_ = 0;
+    uint32_t lastGrenade_ = 0, lastDetonator_ = 0, lastFlameBlast_ = 0, lastPush_ = 0, lastSlam_ = 0, lastAlt_ = 0, lastZoom_ = 0, lastShrapnel_ = 0;
     uint32_t burstStart_ = 0, chargeStart_ = 0, forceWindupUntil_ = 0, lastSwitch_ = 0, healCheckAt_ = 0, noMedsUntil_ = 0;
     bool combatMoving_ = false;
     Vec3 combatSpot_;
@@ -1416,6 +1436,7 @@ private:
         if (dist < tune.closeRadius) {
             if (Has(p, Gun::ForceGun) && close >= 2 && now - lastPush_ >= tune.pushIntervalMs) pick(Plan::ForcePush);
             if (Has(p, Gun::Flamethrower)) pick(Plan::Flame);
+            if (Has(p, Gun::RivetGun) && ShrapnelClear(p, e)) pick(Plan::RivetShrapnel);
             if (Has(p, Gun::Ripper) && !danger) pick(Plan::RipperHold);
         }
         // A group further out.
@@ -1443,7 +1464,8 @@ private:
             if (Has(p, Gun::ForceGun) && dist >= tune.forceBeamMin) pick(Plan::ForceBeam);
             if (Has(p, Gun::Javelin)) pick(Plan::Javelin);
         }
-        // One at a time: limbs.
+        // One at a time: limbs (the rivets first: the same job at more than twice the rate).
+        if (Has(p, Gun::RivetGun)) pick(Plan::Rivet);
         if (Has(p, Gun::PlasmaCutter)) pick(Plan::Cutter);
         if (Has(p, Gun::Ripper)) pick(Plan::RipperThrow);
         if (Has(p, Gun::PulseRifle)) pick(Plan::Pulse);
@@ -1497,6 +1519,7 @@ private:
             return desperate_ && p.detonatorMines >= 0 && p.detonatorMines <= tune.detonatorMinesMax && now - lastDetonator_ >= tune.detonatorCooldownMs
                        ? Plan::DetonatorClose : Plan::Held;
         case Gun::Ripper: return dist < tune.closeRadius ? Plan::RipperHold : Plan::Held;
+        case Gun::RivetGun: return dist <= tune.rivetShrapnelRange ? Plan::RivetShrapnel : Plan::Rivet;
         default: return Plan::Held;
         }
     }
@@ -1512,8 +1535,13 @@ private:
         case Gun::Flamethrower: return dist <= tune.flameRange + 2.0f ? Plan::Flame : Plan::Held;
         case Gun::ForceGun: return Plan::ForceBeam;
         case Gun::ContactBeam: return Plan::ContactCharge;
+        case Gun::RivetGun: return Plan::Rivet;
         default: return Plan::Held;
         }
+    }
+    // The shrapnel spreads: nobody of ours near the target (the lane check in Tick covers the line).
+    bool ShrapnelClear(const Perception& p, const Enemy& e) const {
+        return Distance(p.self, e.pos) <= tune.rivetShrapnelRange && !PlayerNear(p, e.pos, tune.rivetShrapnelBurst);
     }
     // How close the bot wants to be for this plan.
     void PlanRange(Plan plan, float& lo, float& hi) const {
@@ -1534,6 +1562,7 @@ private:
         case Plan::ContactCharge: lo = tune.contactMin; hi = 14.0f; break;
         case Plan::ContactSlam: lo = 0.0f; hi = tune.closeRadius; break;
         case Plan::GrenadeFeet: lo = 0.0f; hi = tune.desperateRadius + 1.0f; break;
+        case Plan::RivetShrapnel: lo = 0.0f; hi = tune.rivetShrapnelRange; break;
         case Plan::DetonatorClose: lo = 0.0f; hi = tune.desperateRadius + 1.0f; break;
         default: break;   // keepMin .. keepMax
         }
@@ -1550,6 +1579,7 @@ private:
         case Plan::Flame: case Plan::FlameBlast: return Gun::Flamethrower;
         case Plan::ForcePush: case Plan::ForceBeam: return Gun::ForceGun;
         case Plan::ContactCharge: case Plan::ContactSlam: return Gun::ContactBeam;
+        case Plan::Rivet: case Plan::RivetShrapnel: return Gun::RivetGun;
         default: return Gun::None;
         }
     }
@@ -1853,10 +1883,14 @@ private:
             if (p.aimErrorDeg <= tune.lineToleranceDeg) { Defer(kOnFire, &Brain::lastDetonator_, now); DeferPlanReset(kOnFire); c.fire = true; }
             return;
         }
-        case Plan::Flame:
+        case Plan::Flame: {
             c.lookAt = e.chest;
-            c.holdFire = dist <= tune.flameRange && p.aimErrorDeg <= 8.0f;
+            const bool lit = dist <= tune.flameRange && p.aimErrorDeg <= 8.0f;
+            const bool keep = static_cast<int32_t>(flameHoldUntil_ - now) > 0 && dist <= tune.flameRange + 1.0f && p.aimErrorDeg <= tune.flameKeepDeg;
+            if (lit) flameHoldUntil_ = now + tune.flameHoldMs;
+            c.holdFire = lit || keep;
             return;
+        }
         case Plan::FlameBlast: {
             c.lookAt = LobPoint(p.self, {e.pos.x, e.pos.y + 0.3f, e.pos.z}, tune.flameBlastSpeed, tune.gravity);
             if (p.aimErrorDeg <= tune.lineToleranceDeg) { Defer(kOnAlt, &Brain::lastFlameBlast_, now); DeferPlanReset(kOnAlt); c.altFire = true; }
@@ -1892,6 +1926,15 @@ private:
             lastFire_ = now;
             return;
         }
+        case Plan::RivetShrapnel:
+            // Five rivets at once at the body; not with one of ours by the target.
+            c.lookAt = e.chest;
+            if (!ShrapnelClear(p, e)) break;   // on with single rivets below
+            if (Ready(p.aimErrorDeg <= Tolerance(dist, tune.chestHalfWidth) * 2.0f, now - lastShrapnel_ >= tune.rivetShrapnelCooldownMs)) {
+                Defer(kOnAlt, &Brain::lastShrapnel_, now);
+                c.altFire = true;
+            }
+            return;
         case Plan::ContactSlam:
             c.lookAt = e.chest;
             Defer(kOnAlt, &Brain::lastSlam_, now);
@@ -1943,7 +1986,9 @@ private:
         }
         if (plan == Plan::Cutter && p.cutterTurning) return;   // the blade is still on its way round
         const float widen = dodger ? tune.dodgerTolerance : 1.0f;
-        if (Ready(p.aimErrorDeg <= Tolerance(dist, limb >= 0 ? tune.aimHalfWidth : tune.chestHalfWidth) * widen, now - lastFire_ >= tune.fireIntervalMs)) {
+        const bool rivets = plan == Plan::Rivet || plan == Plan::RivetShrapnel;
+        if (Ready(p.aimErrorDeg <= Tolerance(dist, limb >= 0 ? tune.aimHalfWidth : tune.chestHalfWidth) * widen,
+                  now - lastFire_ >= (rivets ? tune.rivetFireIntervalMs : tune.fireIntervalMs))) {
             Defer(kOnFire, &Brain::lastFire_, now);
             c.fire = true;
         }
@@ -2934,7 +2979,7 @@ private:
     static bool CrateGun(const Perception& p) {
         if (p.activeSlot < 0 || p.activeSlot >= kGunSlots || p.reloading) return false;
         const GunSlot& g = p.guns[p.activeSlot];
-        const bool plain = g.kind == Gun::PlasmaCutter || g.kind == Gun::PulseRifle || g.kind == Gun::SeekerRifle || g.kind == Gun::LineGun;
+        const bool plain = g.kind == Gun::PlasmaCutter || g.kind == Gun::PulseRifle || g.kind == Gun::SeekerRifle || g.kind == Gun::LineGun || g.kind == Gun::RivetGun;
         return plain && g.clip > 0;
     }
     bool Ignored(uint32_t id, uint32_t now) const {

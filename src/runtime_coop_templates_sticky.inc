@@ -116,7 +116,7 @@ bool SendToSlot(unsigned slot, const coop_template::Packet& packet) {
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = peer.ip;
     to.sin_port = peer.port;
-    return ::sendto(dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(packet);
+    return relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(packet);
 }
 void PollSticky(DWORD now) {
     if (now - lastSend < 25) return;

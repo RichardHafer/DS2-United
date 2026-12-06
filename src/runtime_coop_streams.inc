@@ -47,6 +47,7 @@
 namespace overlay { void Curtain(DWORD ms); void LiftCurtain(); }   // runtime_coop_overlay.inc
 namespace focusrate { void PanelHolds(LONG bit, bool on); }         // runtime_coop_focus.inc
 namespace mirror::agreement { bool PreparingRooms(DWORD now); }
+namespace mpmap { uint32_t LmState(uint32_t* flags); const char* MapNow(); }   // runtime_coop_mpmap.inc
 namespace bot_sense { extern bool losReady; bool CastRaw(const float* from, const float* to, uint32_t exclude, float& fraction, uint32_t& hit); }   // runtime_coop_bot_sense.inc
 namespace streams {
 // No walk of its own here: a necro at the vents, or a dead human watching a partner. Both take
@@ -738,6 +739,7 @@ namespace curtain {
 void MarkLoad(const char* why);
 uint32_t Lookup(uint32_t hash);
 uint32_t MemberHash(const uint32_t* g);
+unsigned CountLoaded(const uint32_t (*members)[4], unsigned count, unsigned* known);
 }
 namespace pin { void ForgetDesired(); }
 void OnRestartLeave() { pin::ForgetDesired(); leave::hold = leave::Hold{}; held = Held{}; noticeShown = false; curtain::MarkLoad("a checkpoint restart"); }
@@ -977,8 +979,32 @@ volatile LONG hidesHeld = 0, arenaHidesRefused = 0;
 // (StreamSetManager::Set::SetDesired_i, the hide returns to 0x00758B7D); the next
 // sets come with the objectives. Survival runs none, so the rooms behind open doors
 // stayed black (15.10. Fuel Core: 32 zonerenders hidden at the arrival, 1 of 6 sets
-// ever desired). On an MP map those hides are refused ([MpMap] ShowAllRooms).
+// ever desired). On an MP map those hides are refused ([MpMap] ShowAllRooms), on the maps of
+// ShowAllRoomsMaps only (empty: every MP map): on Escape the shown rooms let the red outside light
+// into rooms where it never shows (01.12., user).
 bool mpShowAll = true;
+char showAllMaps[256] = "mp_detonate";
+bool ShowAllHere() {
+    if (!showAllMaps[0]) return true;
+    const char* map = mpmap::MapNow();
+    if (!map || !map[0]) return false;
+    // "mp_escape\" or "x\mp_escape": the last part without the trailing separator
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%s", map);
+    size_t len = std::strlen(buf);
+    while (len && (buf[len - 1] == '\\' || buf[len - 1] == '/')) buf[--len] = 0;
+    const char* slash = std::strrchr(buf, '\\');
+    const char* name = slash ? slash + 1 : buf;
+    const size_t n = std::strlen(name);
+    for (const char* p = showAllMaps; *p;) {
+        while (*p == ',' || *p == ' ') ++p;
+        const char* e = p;
+        while (*e && *e != ',' && *e != ' ') ++e;
+        if (e > p && static_cast<size_t>(e - p) <= n && _strnicmp(name + n - (e - p), p, e - p) == 0) return true;
+        p = e;
+    }
+    return false;
+}
 constexpr uint32_t kSetDesiredHideReturnRva = 0x358B7D;
 volatile LONG mpHidesRefused = 0;
 // A running campaign arena (runtime_coop_arena.inc): its rooms stay visible.
@@ -1088,7 +1114,7 @@ bool __fastcall OnHide(void* self, void*, uint32_t handle) {
         InterlockedIncrement(&arenaHidesRefused);
         return true;
     }
-    if (!applying && mpShowAll && mpmap::InVisit() &&
+    if (!applying && mpShowAll && mpmap::InVisit() && ShowAllHere() &&
         static_cast<uint32_t>(reinterpret_cast<uintptr_t>(_ReturnAddress())) - static_cast<uint32_t>(base) == kSetDesiredHideReturnRva) {
         if (InterlockedIncrement(&mpHidesRefused) == 1) gate::Event("coop_streams MP map: the stream set hides room handle %08X, refused (every room stays visible)", handle);
         return true;
@@ -1383,7 +1409,7 @@ bool keepFloor = true;
 constexpr float kAlongM = 20.0f;   // a partner this close walks with us: the switch is ours too
 volatile LONG floorKept = 0, floorSwitches = 0, floorFull = 0, floorLines = 0;
 // The zone set's own work left: loads waiting, streams loading and unloading (SetDesired_i reads the same three).
-constexpr uint32_t kSetLoads = 0x99C, kSetLoading = 0xC8, kSetUnloading = 0x240;
+constexpr uint32_t kSetQueued = 0x99C, kSetUnloadCount = 0xC8, kSetPendingCount = 0x240;   // Set::WorkComplete 0x007578E0 tests all three
 constexpr DWORD kStuckMs = 20000;
 DWORD busySince = 0;
 bool stuckSaid = false;
@@ -1615,9 +1641,9 @@ void __fastcall OnSetDesired(void* self, void*, const uint32_t (*guids)[4], cons
 // and the players stand in a void. After kStuckMs the partner's kept rooms are given up.
 void StuckTick(DWORD now) {
     if (!enabled || !hooked || !askedSet || !peerTable.Count() || !inLevel || !levelSettled) { busySince = 0; return; }
-    uint32_t loads = 0, loading = 0, unloading = 0;
-    if (askedSet != ZoneSet() || !Read(askedSet + kSetLoads, &loads, 4) || !Read(askedSet + kSetLoading, &loading, 4) ||
-        !Read(askedSet + kSetUnloading, &unloading, 4) || loads > 46 || loading > 46 || unloading > 46 || !(loads | loading | unloading)) {
+    uint32_t queued = 0, unloading = 0, pending = 0;
+    if (askedSet != ZoneSet() || !Read(askedSet + kSetQueued, &queued, 4) || !Read(askedSet + kSetUnloadCount, &unloading, 4) ||
+        !Read(askedSet + kSetPendingCount, &pending, 4) || queued > 46 || unloading > 46 || pending > 46 || !(queued | unloading | pending)) {
         busySince = 0;
         return;
     }
@@ -1626,11 +1652,13 @@ void StuckTick(DWORD now) {
     if (!stuckSaid) {
         stuckSaid = true;
         InterlockedIncrement(&stuck);
-        gate::Event("coop_streams zone set STUCK for %lu ms: %u to load, %u loading, %u unloading, %u asked, %u kept for partners%s",
-                    static_cast<unsigned long>(TicksSince(now, busySince)), loads, loading, unloading, askedCount, askedAdded,
+        gate::Event("coop_streams zone set STUCK for %lu ms: %u queued, %u unloading, %u load pending, %u asked, %u kept for partners%s",
+                    static_cast<unsigned long>(TicksSince(now, busySince)), queued, unloading, pending, askedCount, askedAdded,
                     askedAdded ? ": their rooms are given up" : "");
     }
     if (!askedAdded || arena::RunningNow()) return;
+    // Through our own trampoline, past mpmap's foreign member filter: harmless, `asked` came in after
+    // that filter, and SetDesired drops a GUID no TOC knows itself (0x00758D28).
     askedAdded = 0;
     busySince = 0;
     lastDesiredCount = askedCount;
@@ -1763,9 +1791,119 @@ bool FarDoorActivation(void* self, uint32_t node, uint32_t actor) {
     return handled;
 }
 
+// The level start's stream set, watched (observe only). LoadFromCheckpoint activates the
+// checkpoint's set and LOAD_CHECKPOINT waits for its completion. The zone set loads the members
+// one at a time and waits for each one's ALL_DISPATCHED (0x00758080, 0x00758B12); a stream posts
+// that once, so a member somebody else loaded first never completes the set (30.11.: the pool's
+// request inside LOAD_CHECKPOINT, now held back while the zone set works, ZoneSetIdle). A load
+// that takes longer than 3 s logs the zone set's lists and the pending streams, so a stall names
+// the stream it waits for. Layouts: analysis/STREAMSET_RESEARCH_2026-11-30.md.
+namespace setload {
+constexpr uint32_t kBusy = 0x58, kLoadCheckpoint = 11, kRunning = 16;
+constexpr uint32_t kSetManager = 0x1C1C0BC, kUnloadCount = 0xC8, kPending = 0x188, kPendingCount = 0x240, kPendingGuid = 0x248, kQueueCount = 0x99C;
+constexpr DWORD kSlowMs = 3000;
+uint32_t watched = 0;
+DWORD activatedAt = 0;
+bool sawCheckpoint = false, slowLogged = false;
+volatile LONG starts = 0, completed = 0, slow = 0, pushedOn = 0;
+bool Busy(uint32_t set) {
+    uint8_t b = 0;
+    return Read(set + kBusy, &b, 1) && b;
+}
+struct Count { unsigned total = 0, loaded = 0, unknown = 0; };
+// The TOC lookup gives a member's name pointer, not a handle: matched against the loaded streams
+// by name as the curtain does (a failed lookup signature counts every member as unknown).
+Count Members(uint32_t set) {
+    uint32_t list[kMaxMembers][4]{};
+    Count c;
+    c.total = streams::Members(set, list);
+    unsigned known = 0;
+    c.loaded = curtain::CountLoaded(list, c.total, &known);
+    c.unknown = c.total - known;
+    return c;
+}
+uint32_t StreamOf(uint32_t handle) {
+    uint32_t manager = 0, table = 0, buckets = 0, node = 0;
+    if (!handle || !Read(base + kStreamManager, &manager, 4) || !manager || !Read(manager + 0x5C, &table, 4) || !Read(manager + 0x60, &buckets, 4) || !table ||
+        !buckets || !Read(table + 4 * (handle % buckets), &node, 4)) return 0;
+    for (unsigned hops = 0; node && hops < 64; ++hops) {
+        uint32_t h = 0, stream = 0;
+        if (!Read(node, &h, 4)) return 0;
+        if (h == handle) return Read(node + 4, &stream, 4) ? stream : 0;
+        if (!Read(node + 8, &node, 4)) return 0;
+    }
+    return 0;
+}
+void LogZoneSet(const char* why) {
+    uint32_t manager = 0, sets = 0, zone = 0, queued = 0, unloads = 0, pending = 0, guid[4]{};
+    if (!Read(base + kSetManager, &manager, 4) || !manager || !Read(manager + 0x10, &sets, 4) || !sets || !Read(sets, &zone, 4) || !zone) {
+        gate::Event("coop_streams zone set (%s): no set", why);
+        return;
+    }
+    Read(zone + kQueueCount, &queued, 4);
+    Read(zone + kUnloadCount, &unloads, 4);
+    Read(zone + kPendingCount, &pending, 4);
+    Read(zone + kPendingGuid, guid, 16);
+    char text[400] = "";
+    size_t used = 0;
+    for (uint32_t i = 0; i < pending && i < 4; ++i) {
+        uint32_t handle = 0, flags = 0, dispatched = 0, status = 0xFFFFFFFF;
+        Read(zone + kPending + i * 4, &handle, 4);
+        const uint32_t stream = StreamOf(handle);
+        if (stream) { Read(stream + 0x24, &status, 4); Read(stream + 0x54, &flags, 4); Read(stream + 0x68, &dispatched, 4); }
+        used += static_cast<size_t>(std::snprintf(text + used, sizeof(text) - used, " [handle %08X stream %08X status %d flags %04X dispatched %d]", handle, stream,
+                                                  static_cast<int>(status), flags & 0xFFFF, (dispatched >> 31) & 1));
+        if (used >= sizeof(text) - 80) break;
+    }
+    gate::Event("coop_streams zone set (%s): queued %u, unloading %u, load pending %u (entry guid %08X-%08X-%08X-%08X)%s", why, queued, unloads, pending, guid[0], guid[1],
+                guid[2], guid[3], pending ? text : "");
+}
+// From OnActivate, for the level's first set (0x0042DA6A), before the original runs.
+void BeforeLevelStart(uint32_t set) {
+    InterlockedIncrement(&starts);
+    const Count c = Members(set);
+    uint32_t guid[4]{};
+    Read(set + kNodeGuid, guid, 16);
+    gate::Event("coop_streams level start set %08X %08X-%08X-%08X-%08X: busy byte %d, %u member(s), %u loaded, %u unknown to every TOC, zone set %s", set, guid[0],
+                guid[1], guid[2], guid[3], Busy(set) ? 1 : 0, c.total, c.loaded, c.unknown, ZoneSetIdle() ? "idle" : "busy");
+    watched = set;
+    activatedAt = GetTickCount();
+    sawCheckpoint = slowLogged = false;
+}
+// Game thread (streams::Tick).
+void Tick(DWORD now) {
+    if (!watched) return;
+    const uint32_t state = mpmap::LmState(nullptr);
+    const unsigned long age = static_cast<unsigned long>(now - activatedAt);
+    if (state == kLoadCheckpoint) sawCheckpoint = true;
+    if (!sawCheckpoint) {
+        if (now - activatedAt > 60000) watched = 0;
+        return;
+    }
+    if (state == kLoadCheckpoint) {
+        if (!slowLogged && now - activatedAt >= kSlowMs) {
+            slowLogged = true;
+            InterlockedIncrement(&slow);
+            const Count c = Members(watched);
+            gate::Event("coop_streams level start set %08X still loading after %lu ms: busy byte %d, %u of %u member(s) loaded, %u unknown", watched, age, Busy(watched) ? 1 : 0,
+                        c.loaded, c.total, c.unknown);
+            LogZoneSet("a slow checkpoint load");
+        }
+        return;
+    }
+    const bool busy = Busy(watched);
+    InterlockedIncrement(busy ? &pushedOn : &completed);
+    gate::Event("coop_streams level start set %08X: the level went on after %lu ms, %s", watched, age,
+                busy ? "WITHOUT the set's completion (pushed on by the exit guard)" : "the set completed");
+    if (busy) LogZoneSet("the level went on without the set");
+    watched = 0;
+}
+}  // namespace setload
+
 void __fastcall OnActivate(void* self, void*, uint32_t actor) {
     InterlockedIncrement(&activateCalls);
     lastActivationKind = releasing ? kKindFollow : KindOfCaller(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(_ReturnAddress())));
+    if (lastActivationKind == kKindLevelStart && self) setload::BeforeLevelStart(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self)));
     // A door's leave set is chosen from where the players are (see leave).
     if (leave::reissuing) {
         lastActivationKind = kKindDoor;
@@ -1776,7 +1914,9 @@ void __fastcall OnActivate(void* self, void*, uint32_t actor) {
     }
     const uint32_t node = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(self));
     if (recordActivation && node) recordActivation(node, actor, lastActivationKind);
-    if (lastActivationKind == kKindDoor && enabled && FarDoorActivation(self, node, actor)) return;
+    // A released leave set was already chosen from where the players are; the far door check would
+    // skip it once our Isaac had walked on and end the hold with no set loaded.
+    if (lastActivationKind == kKindDoor && enabled && !leave::reissuing && FarDoorActivation(self, node, actor)) return;
     if (pin::enabled && enabled && levelSettled && node) {
         // Nobody waits: what a partner's set still holds stays in the local one (pin::OnSetDesired).
         if (held.used) { held = Held{}; noticeShown = false; }
@@ -1981,6 +2121,25 @@ unsigned LoadedStreams(Loaded* out, unsigned max) {
     }
     return n;
 }
+// How many of these members a mounted TOC knows, and how many of those are loaded (setload).
+unsigned CountLoaded(const uint32_t (*members)[4], unsigned count, unsigned* known) {
+    static Loaded table[512];
+    const unsigned n = LoadedStreams(table, 512);
+    unsigned loaded = 0, k = 0;
+    for (unsigned i = 0; i < count; ++i) {
+        const uint32_t name = Lookup(MemberHash(members[i]));
+        if (!name) continue;
+        ++k;
+        for (unsigned j = 0; j < n; ++j) {
+            if (table[j].name != name) continue;
+            uint32_t status = 0;
+            if (Read(table[j].stream + 0x24, &status, 4) && status == kStatusLoaded) ++loaded;
+            break;
+        }
+    }
+    if (known) *known = k;
+    return loaded;
+}
 // Every stream of this set that a mounted TOC knows is loaded.
 bool SetLoaded(const uint32_t* set) {
     const uint32_t node = GuidZero(set) ? 0 : mirror::ObjectByGuid(set);
@@ -2148,6 +2307,7 @@ int PartnerRooms(unsigned slot, DWORD now, bool load) {
 }
 // Game thread, from Poll.
 void Tick(DWORD now) {
+    if (activateHook) setload::Tick(now);
     curtain::Tick(now);
     pin::StuckTick(now);
     if (!inLevel || !levelSettled) pin::ForgetDesired();
@@ -2244,6 +2404,7 @@ bool Install(FILE* log, const std::string& ini) {
     vis::enabled = GetPrivateProfileIntA("Streams", "VisibilityFollowsWalker", 1, ini.c_str()) != 0;
     vis::unionEnabled = vis::enabled && GetPrivateProfileIntA("Streams", "VisibilityUnion", 0, ini.c_str()) != 0;
     vis::mpShowAll = GetPrivateProfileIntA("MpMap", "ShowAllRooms", 1, ini.c_str()) != 0;
+    GetPrivateProfileStringA("MpMap", "ShowAllRoomsMaps", "mp_detonate", vis::showAllMaps, sizeof(vis::showAllMaps), ini.c_str());
     vis::keepOwnRoom = GetPrivateProfileIntA("Streams", "KeepOwnRoom", 1, ini.c_str()) != 0;
     if (vis::unionEnabled || vis::mpShowAll || GetPrivateProfileIntA("Arena", "Arenas", 1, ini.c_str()) != 0) {
         // sub esp,0x18 / push esi / mov esi,[esp+0x20] / xor al,al / test esi,esi
@@ -2259,7 +2420,8 @@ bool Install(FILE* log, const std::string& ini) {
                  vis::unionEnabled ? 1 : 0);
     std::fprintf(log, "coop_streams keep_own_room=%d (in co-op the room our Isaac stands in is never hidden, line of sight %s)\n", vis::keepOwnRoom && vis::hooked ? 1 : 0,
                  bot_sense::losReady ? "ready" : "not ready yet");
-    std::fprintf(log, "coop_streams mp_show_all_rooms=%d (on an MP map the stream sets hide no room)\n", vis::mpShowAll && vis::hooked ? 1 : 0);
+    std::fprintf(log, "coop_streams mp_show_all_rooms=%d on %s (the stream sets hide no room there)\n", vis::mpShowAll && vis::hooked ? 1 : 0,
+                 vis::showAllMaps[0] ? vis::showAllMaps : "every MP map");
     std::fprintf(log, "coop_streams visibility_follows_walker=%d (a player a scene carried through a door takes the rooms of the partner it carried him to)\n", vis::enabled ? 1 : 0);
     std::fprintf(log, "coop_streams door_leave_fix=%d hold_ms=%lu (a door's leave set follows where the players are, a partner's cutscene room first)\n",
                  leave::enabled ? 1 : 0, static_cast<unsigned long>(leave::holdMs));
@@ -2282,6 +2444,15 @@ bool Install(FILE* log, const std::string& ini) {
 
 void WriteDiagnostics(FILE* log) {
     if (!installed || !enabled) return;
+    {
+        static LONG lastSetLoad = -1;
+        const LONG s = setload::starts + setload::completed * 3 + setload::slow * 5 + setload::pushedOn * 7;
+        if (s != lastSetLoad) {
+            lastSetLoad = s;
+            std::fprintf(log, "coop_streams level start sets=%ld completed=%ld slow_over_3s=%ld went_on_without_completion=%ld\n", setload::starts, setload::completed,
+                         setload::slow, setload::pushedOn);
+        }
+    }
     static LONG last = -1;
     const LONG activity = InterlockedCompareExchange(&completions, 0, 0) + InterlockedCompareExchange(&mismatches, 0, 0) +
                           InterlockedCompareExchange(&matches, 0, 0) + InterlockedCompareExchange(&heldCount, 0, 0) + InterlockedCompareExchange(&refusedMirrored, 0, 0) +

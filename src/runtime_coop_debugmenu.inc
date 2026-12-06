@@ -32,6 +32,7 @@ bool open = false, published = false;
 coop_debug::Cursor cursor;
 coop_debug::Confirm confirm;
 coop_shop::Edge toggleEdge;
+panelinput::PadOpen padOpen;   // [Debug] PadKey
 panelinput::Reader input;
 coop_shop::View lastView{};
 char status[96] = "";
@@ -96,10 +97,10 @@ bool HookDamage() {
 
 // --- zero G: CharacterMovementComponent::UpdateGravity (0x00F72E30) asks the map's gravity fields
 // for the vector at +0x120 and sets flags +0x144 bit 1 (zero-G) or bit 0 from its length. The mid hook
-// at 0x00F72EB3, past the query on both paths, replaces the vector of the local Isaac alone; the game's
+// at 0x00F72EB9, past the query on both paths, replaces the vector of the local Isaac alone; the game's
 // own zero-G and landing machines do the rest. +0x14 bit 3 skips the query, so a vector we wrote may
 // still stand there the next time: the field's own is kept and put back with AUTO.
-constexpr uint32_t kGravitySiteRva = 0xB72EB3, kCmcBits = 0x14, kCmcGravity = 0x120;
+constexpr uint32_t kGravitySiteRva = 0xB72EB9, kCmcBits = 0x14, kCmcGravity = 0x120;
 safetyhook::MidHook gravityHook;
 bool gravityHooked = false, gravityTried = false;
 volatile LONG zeroG = coop_debug::kZeroGAuto, zeroGCmc = 0, zeroGForced = 0, zeroGRestored = 0, zeroGFaults = 0;
@@ -432,7 +433,8 @@ void UseHost(int row, uint32_t player, DWORD now) {
         SetStatus(coop_shop::kStatusInfo, "Space or click again: %s", HostRowName(row));
         return;
     }
-    if (row != kStartRun && row != kRestartRun && row != kRestartCheckpoint) progress::Taint("a host tool");
+    // Bot deaths make the game harder, not easier: no cheat.
+    if (row != kStartRun && row != kRestartRun && row != kRestartCheckpoint && row != kBotsCanDie && row != kBotRespawnTime) progress::Taint("a host tool");
     switch (row) {
     case kStartRun: AskDirector(1, 0, "Start the run"); return;
     case kJumpWave: { char what[32]; std::snprintf(what, sizeof(what), "Jump to wave %d", hostValues.wave); AskDirector(2, hostValues.wave, what); return; }
@@ -461,6 +463,23 @@ void UseHost(int row, uint32_t player, DWORD now) {
         const bool ok = gamemode::RequestRestart() == 1;
         SetStatus(ok ? coop_shop::kStatusGood : coop_shop::kStatusBad, ok ? "Checkpoint restart asked; the partners follow" : "The restart site did not verify");
         Line("host tool checkpoint restart: %s", ok ? "asked" : "REFUSED (site not verified)");
+        return;
+    }
+    case kBotsCanDie: {
+        // Bots live on the host (or solo) only, so the switch stays here.
+        InterlockedIncrement(&hostTools);
+        const bool on = !bot::CampaignDeathOn();
+        bot::SetCampaignDeathFromMenu(on);
+        SetStatus(coop_shop::kStatusGood, "Bots can die in the campaign: %s (over the INI)", on ? "ON" : "OFF");
+        Line("host tool bots can die (campaign): %s, the INI says %d; the menu wins until the game closes", on ? "on" : "off", bot::campaignDeathIni ? 1 : 0);
+        return;
+    }
+    case kBotRespawnTime: {
+        InterlockedIncrement(&hostTools);
+        if (!hostValues.botRespawnS) hostValues.botRespawnS = bot::CampaignRespawnS();
+        bot::SetCampaignRespawnFromMenu(hostValues.botRespawnS);
+        SetStatus(coop_shop::kStatusGood, "Bot respawn time in the campaign: %d s (over the INI)", bot::CampaignRespawnS());
+        Line("host tool bot respawn time (campaign): %d s, the INI says %d s", bot::CampaignRespawnS(), bot::campaignRespawnIni);
         return;
     }
     default:
@@ -492,6 +511,12 @@ void HostRowText(int row, DWORD now, coop_shop::Row& r, char* detail, size_t det
         break;
     case kCreditsAll: std::snprintf(r.right, sizeof(r.right), "+%d", creditStep); break;
     case kGodAll: std::snprintf(r.right, sizeof(r.right), "%s", godAll ? "ON" : "OFF"); break;
+    case kBotsCanDie: std::snprintf(r.right, sizeof(r.right), "%s%s", bot::CampaignDeathOn() ? "ON" : "OFF", bot::CampaignDeathFromMenu() ? "" : " (INI)"); break;
+    case kBotRespawnTime: {
+        const int inUse = bot::CampaignRespawnS(), shown = hostValues.botRespawnS ? hostValues.botRespawnS : inUse;
+        std::snprintf(r.right, sizeof(r.right), "%s%d S%s", shown != inUse ? "SET " : "", shown, shown == inUse && !bot::CampaignRespawnFromMenu() ? " (INI)" : "");
+        break;
+    }
     default: std::snprintf(r.right, sizeof(r.right), "%s", armed ? "AGAIN" : "USE"); break;
     }
     static const char* const kDetails[kHostRowCount] = {
@@ -509,7 +534,9 @@ void HostRowText(int row, DWORD now, coop_shop::Row& r, char* detail, size_t det
         "Added to every player's credits",
         "Every partner is put where you stand",
         "No damage reaches any player's health (scripted deaths still kill)",
-        "The pause menu's checkpoint restart; the partners follow"};
+        "The pause menu's checkpoint restart; the partners follow",
+        "Story: a dead bot comes back by you after the respawn time. Wins over the INI",
+        "Q/E change by 5 s (Shift: 25), Space sets it: game time without pauses and scenes"};
     std::snprintf(detail, detailSize, "%s", kDetails[row]);
     if (NetRole() == 2) { r.style = coop_shop::kRowUnavailable; std::snprintf(r.right, sizeof(r.right), "HOST ONLY"); return; }
     if (HostRowIsDirector(row) && !adminFn) { r.style = coop_shop::kRowUnavailable; std::snprintf(r.right, sizeof(r.right), "N/A"); }
@@ -572,6 +599,37 @@ bool InMainMenu() {
     return !level::CurrentMap(map, sizeof(map), stream, sizeof(stream)) || _strnicmp(map, "frontend", 8) == 0;
 }
 void ArmJacketGuard(const char* chapter, const char* name, uint32_t isaacNow);   // below
+// [Debug] JumpViaMenu: the script's chapter change within ds_2 left the target chapter without
+// its rooms when we were already in that chapter (30.11.: CH03 church twice from inside CH03, no
+// map, Isaac fell), and every such load sat in LOAD_CHECKPOINT until the exit guard pushed it.
+// The new game launch from the main menu loads cleanly, so a jump from a level goes back to the
+// main menu first and starts from there. With partners connected the host's return to the menu
+// would end the match, so co-op keeps the chapter change.
+bool jumpViaMenu = false;   // a fallback since coop_streams' set loading fix
+struct MenuJump { bool used = false; int row = -1; DWORD askedAt = 0, menuSince = 0; };
+MenuJump menuJump;
+volatile LONG menuJumps = 0, menuJumpsLaunched = 0, menuJumpsFailed = 0, menuJumpsCoop = 0;
+void Load(int row, bool fromHost);
+void MenuJumpTick(DWORD now, bool running, bool menuNow) {
+    if (!menuJump.used) return;
+    if (!menuNow || !running || LevelChangePending()) {
+        menuJump.menuSince = 0;
+        if (now - menuJump.askedAt > 30000) {
+            InterlockedIncrement(&menuJumpsFailed);
+            Line("jump through the main menu to row %d given up: no running main menu 30 s after the request", menuJump.row);
+            SetStatus(coop_shop::kStatusBad, "The main menu never came");
+            menuJump = MenuJump{};
+        }
+        return;
+    }
+    if (!menuJump.menuSince) { menuJump.menuSince = now; return; }
+    if (now - menuJump.menuSince < 1500) return;
+    const int row = menuJump.row;
+    Line("jump through the main menu: in the main menu %lu ms after the request, launching row %d", static_cast<unsigned long>(now - menuJump.askedAt), row);
+    menuJump = MenuJump{};
+    InterlockedIncrement(&menuJumpsLaunched);
+    Load(row, false);
+}
 // The whole campaign is one map (ds_2), so the level follow never takes a jump within it:
 // the host's jump goes to every partner as a host tool, and a connected client's own
 // jump is refused (user, 19.10.: both had to jump by hand).
@@ -594,6 +652,24 @@ void Load(int row, bool fromHost) {
         return;
     }
     if (arena::state != arena::State::Off) arena::End("a debug menu checkpoint jump");
+    if (!menu && jumpViaMenu) {
+        if (peerTable.Count()) {
+            InterlockedIncrement(&menuJumpsCoop);
+            Line("jump to %s: partners connected, the chapter change in the level is kept (the host's return to the menu would end the match)", label);
+        } else {
+            const bool left = mpmap::LaunchFrontendRaw();
+            InterlockedIncrement(left ? &menuJumps : &jumpsRefused);
+            Line("jump to %s (%s) from the level goes through the main menu: LaunchFrontend %s", label, ch.key, left ? "called" : "FAILED");
+            if (!left) { SetStatus(coop_shop::kStatusBad, "Could not leave to the main menu"); return; }
+            menuJump = MenuJump{true, row, GetTickCount(), 0};
+            SetStatus(coop_shop::kStatusGood, "Main menu first, then %s", label);
+            char text[96];
+            std::snprintf(text, sizeof(text), "LOADING %s", label);
+            for (char* c = text; *c; ++c) *c = static_cast<char>(std::toupper(static_cast<unsigned char>(*c)));
+            notice::Show(text);
+            return;
+        }
+    }
     bool ok = false;
     if (menu) {
         ok = mpmap::StartCampaignFromMenu("ds_2", ch.stream, cp.guid);
@@ -842,9 +918,15 @@ void Publish(uint32_t player, DWORD now) {
     const bool shopNewer = shop::statusAt > statusAt && now - shop::statusAt < kStatusMs;
     if (shopNewer) { std::snprintf(v.status, sizeof(v.status), "%s", shop::status); v.statusKind = shop::statusKind; }
     else if (status[0] && (static_cast<LONG>(now - statusAt) <= 0 || now - statusAt < kStatusMs)) { std::snprintf(v.status, sizeof(v.status), "%s", status); v.statusKind = statusKind; }
-    char keyName[16];
-    std::snprintf(v.hint, sizeof(v.hint), "A/D TAB  W/S ROW  Q/E %s  SPACE OR CLICK USE  %s CLOSE",
-                  cursor.tab == coop_debug::kLevels ? "CHAPTER" : cursor.tab == coop_debug::kHost ? "VALUE" : "PAGE", coop_shop::KeyName(key, keyName));
+    char keyName[24];
+    const char* page = cursor.tab == coop_debug::kLevels ? "CHAPTER" : cursor.tab == coop_debug::kHost ? "VALUE" : "PAGE";
+    v.padStyle = panelinput::HintStyle();
+    if (v.padStyle)
+        std::snprintf(v.hint, sizeof(v.hint), "%c%c TAB  %c ROW/%s  %c USE  %c CLOSE", coop_shop::kGlyphLb, coop_shop::kGlyphRb, coop_shop::kGlyphDpad, page,
+                      coop_shop::kGlyphA, coop_shop::kGlyphB);
+    else
+        std::snprintf(v.hint, sizeof(v.hint), COOP_KEYCAP("A") COOP_KEYCAP("D") "TAB  " COOP_KEYCAP("W") COOP_KEYCAP("S") "ROW  " COOP_KEYCAP("Q") COOP_KEYCAP("E")
+                      "%s  " COOP_KEYCAP("SPACE") "USE  %sCLOSE", page, coop_shop::KeyCap(key, keyName));
     if (published && std::memcmp(&v, &lastView, sizeof(v)) == 0) return;
     lastView = v;
     published = true;
@@ -949,6 +1031,7 @@ void TickInner() {
     KitTick(now, player, running);
     JacketTick(now, player, running);
     HoldTick(running);
+    MenuJumpTick(now, running, menuNow);
     LookUpDirector(now);
     if (infiniteStasis && player && running && now - stasisAt >= 500) {
         stasisAt = now;
@@ -956,7 +1039,10 @@ void TickInner() {
     }
     const bool focused = necro::GameWindowFocused();
     auto down = [&](int vk) { return focused && vk && (GetAsyncKeyState(vk) & 0x8000) != 0; };
-    const bool toggle = toggleEdge.Pressed(down(key));
+    const bool keyToggle = toggleEdge.Pressed(down(key));
+    if (keyToggle) panelinput::UsedKeys();
+    panelinput::UpdateL3(focused);
+    const bool toggle = keyToggle || (panelinput::l3Scheme ? panelinput::TakeL3(coop_pad_gesture::Event::Hold) : padOpen.Pressed(focused));
     if (toggle) {
         if (open) Close("its key");
         else Open(now, player, menuNow);
@@ -975,6 +1061,7 @@ void TickInner() {
     // up in the pause menu and in the main menu; the first build hid it whenever the
     // game time stood still, and with a stale Isaac that was the whole main menu.
     const panelinput::Frame f = input.Read(now, focused);
+    if (f.close) { Close("B on the pad"); return; }
     if (f.tab >= 0 && f.tab < coop_debug::kTabCount) cursor.tab = f.tab;
     if (f.left) coop_debug::StepTab(cursor, -1);
     if (f.right) coop_debug::StepTab(cursor, 1);
@@ -983,8 +1070,10 @@ void TickInner() {
     if (f.down) coop_debug::StepRow(cursor, 1, count);
     if (f.scroll) coop_debug::StepRow(cursor, f.scroll, count);
     if ((f.pageUp || f.pageDown) && tab == coop_debug::kLevels) cursor.row[tab] = coop_debug::ChapterJump(cursor.row[tab], f.pageDown ? 1 : -1);
-    else if ((f.pageUp || f.pageDown) && tab == coop_debug::kHost && coop_debug::HostRowHasValue(cursor.row[tab]))
+    else if ((f.pageUp || f.pageDown) && tab == coop_debug::kHost && coop_debug::HostRowHasValue(cursor.row[tab])) {
+        if (cursor.row[tab] == coop_debug::kBotRespawnTime && !hostValues.botRespawnS) hostValues.botRespawnS = bot::CampaignRespawnS();
         coop_debug::StepHostValue(hostValues, cursor.row[tab], (f.pageDown ? 1 : -1) * ((GetAsyncKeyState(VK_SHIFT) & 0x8000) ? 5 : 1), familyCount);
+    }
     else if (f.pageUp || f.pageDown) coop_debug::StepRow(cursor, f.pageDown ? kRowsShown : -kRowsShown, count);
     // The view's rows start at the tab's top row.
     if (f.hoverRow >= 0 && cursor.top[tab] + f.hoverRow < count) cursor.row[tab] = cursor.top[tab] + f.hoverRow;
@@ -1034,6 +1123,12 @@ void Install(FILE* log, const std::string& ini) {
     key =GetPrivateProfileIntA("Debug", "Key", VK_INSERT, ini.c_str());
     if (key <= 0 || key > 255) key = VK_INSERT;
     holdSaves = GetPrivateProfileIntA("Debug", "HoldSaves", 1, ini.c_str()) != 0;
+    jumpViaMenu = GetPrivateProfileIntA("Debug", "JumpViaMenu", 0, ini.c_str()) != 0;
+    {
+        char text[48]{};
+        GetPrivateProfileStringA("Debug", "PadKey", "L3+R3", text, sizeof(text), ini.c_str());
+        if (!coop_camtools::ParseBind(text, padOpen.bind)) { padOpen.bind = coop_camtools::PadBind{}; std::fprintf(log, "debug menu PadKey '%s' unknown: no pad key\n", text); }
+    }
     creditStep = GetPrivateProfileIntA("Debug", "Credits", 10000, ini.c_str());
     nodeStep = GetPrivateProfileIntA("Debug", "PowerNodes", 5, ini.c_str());
     if (creditStep < 1 || creditStep > 1000000) creditStep = 10000;
@@ -1074,11 +1169,12 @@ void WriteDiagnostics(FILE* log) {
         std::fprintf(log, "debug straitjacket jumps=%ld kept=%ld cleared=%ld faults=%ld site=%d\n", jacketJumps, jacketKept, jacketCleared, jacketFaults, jacketSite);
     }
     static LONG lastSync = -1;
-    const LONG syncNow = jumpsSent + jumpsFollowed * 7 + jumpsMismatched * 13 + clientJumpsRefused * 17;
+    const LONG syncNow = jumpsSent + jumpsFollowed * 7 + jumpsMismatched * 13 + clientJumpsRefused * 17 + menuJumps * 19 + menuJumpsLaunched * 23 +
+                        menuJumpsFailed * 29 + menuJumpsCoop * 31;
     if (syncNow != lastSync) {
         lastSync = syncNow;
-        std::fprintf(log, "debug jump_sync sent=%ld followed=%ld mismatched=%ld client_jumps_refused=%ld\n", jumpsSent, jumpsFollowed, jumpsMismatched,
-                     clientJumpsRefused);
+        std::fprintf(log, "debug jump_sync sent=%ld followed=%ld mismatched=%ld client_jumps_refused=%ld | via_menu=%d asked=%ld launched=%ld given_up=%ld coop_kept_in_level=%ld\n",
+                     jumpsSent, jumpsFollowed, jumpsMismatched, clientJumpsRefused, jumpViaMenu ? 1 : 0, menuJumps, menuJumpsLaunched, menuJumpsFailed, menuJumpsCoop);
     }
 }
 }  // namespace debugmenu

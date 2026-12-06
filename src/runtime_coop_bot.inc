@@ -221,6 +221,11 @@ struct Unit {
     DWORD ammoCheckAt = 0;
     bool died = false;   // its death state started: the body is replaced by a new one
     DWORD diedAt = 0;    // Versus: when it died; the body lies until the new one comes
+    // Dead in the campaign ([Bot] CampaignDeath): the respawn clock and what held it last.
+    coop_bot_death::Clock respawnClock;
+    uint8_t respawnHold = 0;
+    bool respawnDueLogged = false;
+    DWORD simStillSince = 0, respawnSpotAt = 0, noRoomSince = 0;
     DWORD zeroSince = 0, zeroCheckAt = 0;   // its health at zero without a death message (the fail-safe in TickUnit)
     uint32_t blockedBy = 0;   // whoever sits in its Player slot while it has no body
     DWORD blockedSince = 0;
@@ -242,6 +247,8 @@ struct Unit {
     // Hidden for the leader's scene (the hide count of each, and what it was).
     uint32_t hiddenBody = 0, hiddenItem = 0, hiddenHelmet = 0, hiddenBodyVt = 0, hiddenItemVt = 0, hiddenHelmetVt = 0;
     DWORD sceneSince = 0, farSince = 0, cabinMissSince = 0, cabinCheckAt = 0;
+    LONG summonSeen = 0;   // the leader's last call (Summon) this bot answered
+    DWORD summonTryAt = 0;
     bool sceneHides = false;   // the running scene is of a kind that hides the bots
     bool catchUpPending = false;   // a catch-up held back while the leader climbed
     DWORD desperateAt = 0;         // its last desperate shot: its own blast spares it for a while
@@ -392,6 +399,7 @@ void Publish() {
     for (unsigned i = 0; i < kMaxBots; ++i) {
         botEntities[i] = units[i].entity;
         botHolding[i] = units[i].entity && units[i].holding;
+        botDown[i] = units[i].entity && units[i].died;
     }
 }
 void SnapIsaac(Unit& unit, uint32_t leader);   // "suits", below
@@ -777,6 +785,7 @@ bool camFadeFix = false;
 int camViewport = -1;
 safetyhook::InlineHook camNotifyHook;
 volatile LONG camFadeDropped = 0, camFadePassed = 0, camFadeBotSelf = 0;
+void FadeBlockers(const void* blender);   // below: [Coop] FadeBlockingPlayers
 void __fastcall OnBlenderUpdate(void* blender, void*) {
     const uint32_t cm = CameraManager();
     uint32_t blenders = 0;
@@ -785,6 +794,7 @@ void __fastcall OnBlenderUpdate(void* blender, void*) {
                       ? static_cast<int>((reinterpret_cast<uint32_t>(blender) - blenders) / kBlenderSize)
                       : -1;
     reinterpret_cast<void(__thiscall*)(void*)>(base + kBlenderUpdateRva)(blender);
+    if (camViewport == 0) FadeBlockers(blender);   // the local screen's camera has just moved
     camViewport = saved;
 }
 void __fastcall OnCamNotify(void* component, void*) {
@@ -796,8 +806,13 @@ void __fastcall OnCamNotify(void* component, void*) {
     InterlockedIncrement(&camFadePassed);
     camNotifyHook.thiscall<void>(component);
 }
-bool InstallCamFade(FILE* log) {
-    if (!camFadeFix) { std::fprintf(log, "bot camera_fade_fix=0\n"); return false; }
+// The camera update rerouted through OnBlenderUpdate: once, for the bots' camera fade fix and the
+// fade of players in the way.
+bool blenderRouted = false, blenderTried = false;
+const char* blenderWhy = "not tried";
+bool RouteBlender() {
+    if (blenderTried) return blenderRouted;
+    blenderTried = true;
     // mov ecx,[esi+10h] / add ecx,ebx / call CameraBlender::Update / mov eax,[esi+164h]
     unsigned char want[16] = {0x8B, 0x4E, 0x10, 0x03, 0xCB, 0xE8, 0, 0, 0, 0, 0x8B, 0x86, 0x64, 0x01, 0x00, 0x00};
     const int32_t rel = static_cast<int32_t>(kBlenderUpdateRva - (kBlenderCallRva + 5));
@@ -817,13 +832,82 @@ bool InstallCamFade(FILE* log) {
             routed = true;
         }
     }
+    blenderRouted = routed;
+    blenderWhy = routed ? "routed" : (pristine ? "protect failed" : "bytes differ");
+    return routed;
+}
+bool InstallCamFade(FILE* log) {
+    if (!camFadeFix) { std::fprintf(log, "bot camera_fade_fix=0\n"); return false; }
+    const bool routed = RouteBlender();
     // push esi / mov esi,ecx / mov eax,[esi+1Ch] / test eax,eax / jz
     static const unsigned char kNotify[] = {0x56, 0x8B, 0xF1, 0x8B, 0x46, 0x1C, 0x85, 0xC0, 0x74, 0x1C};
     const bool notify = routed && hook_site::Install(log, "bot CameraInteractionComponent::NotifyInteraction", base + kCamNotifyRva, kNotify, sizeof(kNotify),
                                                      reinterpret_cast<void*>(OnCamNotify), camNotifyHook);
     std::fprintf(log, "bot camera_fade_fix=%d (blender_call=%s notify_hook=%d: a bot's camera fades nobody, its own body is not faded by it)\n",
-                 routed && notify ? 1 : 0, routed ? "routed" : (pristine ? "protect failed" : "bytes differ"), notify ? 1 : 0);
+                 routed && notify ? 1 : 0, blenderWhy, notify ? 1 : 0);
     return routed && notify;
+}
+
+// [Coop] FadeBlockingPlayers (from Vandal's fork): a partner's ghost or a bot between the camera
+// and the local Isaac, or right against the camera, goes translucent on this screen through its
+// own alpha (Entity::SetAlpha 0x007D10F0, the float at +0x158) and comes back once clear, about
+// five full fades a second. coop_camfade.h decides who is in the way.
+constexpr uint32_t kSetAlphaRva = 0x3D10F0;
+bool playerFade = false;
+float fadeRadius = coop_camfade::kDefaultRadius, fadeAlpha = 0.25f;
+struct FadedPlayer { uint32_t entity; float alpha; };
+FadedPlayer fadedPlayers[8]{};
+DWORD fadeStepAt = 0;
+volatile LONG alphaFades = 0, alphaFaults = 0;
+__declspec(noinline) bool SetAlphaRaw(uint32_t entity, float a) {
+    __try {
+        reinterpret_cast<void(__thiscall*)(void*, float)>(base + kSetAlphaRva)(reinterpret_cast<void*>(static_cast<uintptr_t>(entity)), a);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        InterlockedIncrement(&alphaFaults);
+        return false;
+    }
+}
+void FadeBlockers(const void* blender) {
+    if (!playerFade || InterlockedCompareExchange(&alphaFaults, 0, 0) >= 5) return;
+    const uint32_t local = LocalSlotZeroEntity();
+    float cam[3]{}, me[3]{};
+    if (!local || !Read(reinterpret_cast<uintptr_t>(blender) + kBlenderCameraPos, cam, sizeof(cam)) || !Read(local + 0xC0, me, sizeof(me))) return;
+    uint32_t pm = 0, slots = 0, capacity = 0;
+    if (!Read(base + kPlayerManagerRva, &pm, 4) || !pm || !Read(pm + 4, &slots, 4) || !slots || !Read(pm + 8, &capacity, 4) || capacity > 8) return;
+    const DWORD now = GetTickCount();
+    const DWORD dt = fadeStepAt && now - fadeStepAt < 500 ? now - fadeStepAt : 16;
+    fadeStepAt = now;
+    const float step = 5.0f * static_cast<float>(dt) / 1000.0f;
+    for (uint32_t id = 1; id < capacity && id < 8; ++id) {
+        uint32_t bp = 0, vtable = 0, entity = 0;
+        float feet[3]{};
+        FadedPlayer& f = fadedPlayers[id];
+        if (Read(slots + id * 4, &bp, 4) && bp >= 0x10000 + kBasePlayer) entity = bp - kBasePlayer;
+        if (!entity || entity == local || !Read(entity, &vtable, 4) || vtable != base + placement::kPlayerPrimaryVtableRva || !Read(entity + 0xC0, feet, sizeof(feet))) {
+            f = FadedPlayer{};
+            continue;
+        }
+        if (f.entity != entity) f = FadedPlayer{entity, 1.0f};
+        const float target = coop_camfade::Blocks(cam, me, feet, fadeRadius) ? fadeAlpha : 1.0f;
+        if (f.alpha == target) continue;
+        f.alpha = f.alpha < target ? std::min(target, f.alpha + step) : std::max(target, f.alpha - step);
+        if (SetAlphaRaw(entity, f.alpha) && target < 1.0f) InterlockedIncrement(&alphaFades);
+    }
+}
+// From coop's install, bots or none: partners' ghosts get in the way too.
+void InstallPlayerFade(FILE* log, const std::string& ini) {
+    playerFade = GetPrivateProfileIntA("Coop", "FadeBlockingPlayers", 1, ini.c_str()) != 0;
+    char text[32] = "";
+    GetPrivateProfileStringA("Coop", "FadeRadius", "0.55", text, sizeof(text), ini.c_str());
+    const float r = static_cast<float>(std::atof(text));
+    fadeRadius = r >= 0.2f && r <= 2.0f ? r : coop_camfade::kDefaultRadius;
+    const int a = static_cast<int>(GetPrivateProfileIntA("Coop", "FadeBlockingAlpha", 25, ini.c_str()));
+    fadeAlpha = static_cast<float>(a < 0 ? 0 : a > 95 ? 95 : a) / 100.0f;
+    if (!playerFade) { std::fprintf(log, "coop fade_blocking_players=0\n"); return; }
+    if (!RouteBlender()) playerFade = false;
+    std::fprintf(log, "coop fade_blocking_players=%d radius=%.2f m alpha=%.2f (camera blender call %s)\n", playerFade ? 1 : 0, fadeRadius, fadeAlpha,
+                 blenderWhy);
 }
 
 // Pickup prompts. Every
@@ -900,6 +984,7 @@ bool IsBotGhost(uint32_t entity) {
 volatile LONG ghostDeathMessages = 0, ghostFloorCatches = 0, ghostFloorLines = 0;
 bool MortalNow();      // below
 bool VersusMortal();   // below
+bool SharedMortal();   // below
 
 // The last net: should the bot's health reach zero anyway, its PlayerDeathSM
 // (HandleStateMessage 0x008A12D0, thiscall, ret 0x14, message id the fourth
@@ -911,6 +996,7 @@ volatile LONG deathMessages = 0;
 unsigned char __fastcall OnDeathSm(void* sm, void*, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t message, uint32_t a4) {
     uint32_t owner = 0;
     const bool ownerRead = Read(reinterpret_cast<uintptr_t>(sm) + 0x50, &owner, 4);
+    if (ownerRead) downed::NoteDeathMessage(owner, message);
     if (ownerRead && respawn::SwallowDeathMessage(owner, message)) return 1;
     if (ownerRead && spectate::SwallowDeathMessage(owner, message)) return 1;
     if (ownerRead && IsBotEntity(owner) &&
@@ -947,6 +1033,38 @@ unsigned char __fastcall OnDeathSm(void* sm, void*, uint32_t a0, uint32_t a1, ui
 // bot's pass runs without them and hands them on untouched.
 constexpr uint32_t kEvaluateRva = 0x37E2F0, kInjectedEvents = 0x18BC;
 volatile LONG keysKept = 0, keysKeptBodiless = 0, keysTakenByOther = 0, keysTakenLines = 0;
+// What the bots press right now, for the input lines ("1:0500 tk" per bot with a body).
+// True when one of them aims, fires, uses alt fire or the med pack, or holds a kinesis object.
+bool BotPresses(char* out, size_t size) {
+    size_t at = 0;
+    bool busy = false;
+    out[0] = 0;
+    for (const Unit& unit : units) {
+        if (!unit.entity || at + 16 >= size) continue;
+        const bool tk = unit.tkStep != TkStep::None;
+        busy = busy || tk || (unit.lastWritten & (kAim | kFire | kAltFire | kMedpack)) != 0;
+        const int n = std::snprintf(out + at, size - at, "%s%u:%04X%s", at ? " " : "", unit.index + 1, unit.lastWritten, tk ? " tk" : "");
+        if (n > 0) at += static_cast<size_t>(n);
+    }
+    if (!at) std::snprintf(out, size, "none");
+    return busy;
+}
+// The human's keyboard actions as his own event pass sees them (28.11.: kinesis and alt fire
+// did nothing now and then while the bots acted). One line per new set, bounded.
+volatile LONG humanKeySets = 0, humanKeySetsBotsBusy = 0, humanKeyLines = 0;
+uint32_t humanKeysWere[4]{};
+void NoteHumanKeys(const uint32_t* keys) {
+    if (std::memcmp(keys, humanKeysWere, sizeof(humanKeysWere)) == 0) return;
+    std::memcpy(humanKeysWere, keys, sizeof(humanKeysWere));
+    if (!(keys[0] | keys[1] | keys[2] | keys[3])) return;
+    char bots[96];
+    const bool busy = BotPresses(bots, sizeof(bots));
+    InterlockedIncrement(&humanKeySets);
+    if (busy) InterlockedIncrement(&humanKeySetsBotsBusy);
+    if (InterlockedIncrement(&humanKeyLines) <= 60)
+        gate::Event("input: keyboard events %08X %08X %08X %08X reach Isaac's pass (pad 15 configs %u; bots %s)", keys[0], keys[1], keys[2], keys[3],
+                    ConfigCount(15), bots);
+}
 // A bot's pad stays plugged in while the bot has no body (dead, given up, between bodies), and
 // its pass took the human's keys then: space and kinesis did nothing now and then for months
 // (02.11.). So every bot pad is skipped, body or not. Keys any other controller than Isaac's
@@ -960,6 +1078,7 @@ uint32_t __fastcall OnEvaluate(void* manager, void*, uint32_t index) {
     if (!botPad) {
         uint32_t before[4]{};
         std::memcpy(before, reinterpret_cast<const void*>(injected), sizeof(before));
+        if ((index & 0xFF) == human) NoteHumanKeys(before);
         // A follower plays a scene with the leader's controller: its own keyboard actions do not
         // count (02.11.: the client mashed through the host's failed prompt and lived).
         if ((before[0] | before[1] | before[2] | before[3]) && (index & 0xFF) == human && cutscene::leadinput::injecting) {
@@ -1188,8 +1307,44 @@ bool NecroInGame() {
     return false;
 }
 // A Versus round on its map keeps its own rule (VersusDeaths); InVersus alone outlives the visit.
-bool MortalNow() { return VersusMortal() || (!(mpnative::InVersus() && mpmap::InVisit()) && NecroInGame()); }
-const char* MortalWhy() { return VersusMortal() ? "in Versus" : "with a necro player in the game"; }
+bool NecroMortal() { return !(mpnative::InVersus() && mpmap::InVisit()) && NecroInGame(); }
+// [Bot] CampaignDeath: in the story the bots die too and come back CampaignRespawnSeconds of
+// game time later. The debug menu's switch, once used, wins over the INI for the session.
+bool campaignDeathIni = false;
+int campaignRespawnIni = coop_bot_death::kRespawnDefaultS;
+volatile LONG campaignDeathMenu = -1, campaignRespawnMenu = -1;
+volatile LONG campaignBotDeaths = 0, campaignBotRespawns = 0, campaignBodiesTaken = 0, campaignSceneTakes = 0, campaignHoldChanges = 0, campaignHoldLines = 0,
+              campaignSpotsFloor = 0, campaignSpotsTrail = 0, campaignSpotsBehind = 0, campaignNoRoom = 0, campaignNoRoomLines = 0, campaignSimFallbacks = 0,
+              campaignClocksDropped = 0, campaignMenuChanges = 0;
+bool CampaignDeathOn() { return coop_bot_death::DeathOn(campaignDeathIni, static_cast<int>(InterlockedCompareExchange(&campaignDeathMenu, 0, 0))); }
+int CampaignRespawnS() { return coop_bot_death::RespawnS(campaignRespawnIni, static_cast<int>(InterlockedCompareExchange(&campaignRespawnMenu, 0, 0))); }
+bool CampaignDeathFromMenu() { return InterlockedCompareExchange(&campaignDeathMenu, 0, 0) >= 0; }
+bool CampaignRespawnFromMenu() { return InterlockedCompareExchange(&campaignRespawnMenu, 0, 0) >= 0; }
+void SetCampaignDeathFromMenu(bool on) {
+    const bool was = CampaignDeathOn();
+    InterlockedExchange(&campaignDeathMenu, on ? 1 : 0);
+    InterlockedIncrement(&campaignMenuChanges);
+    gate::Event("bot: the debug menu sets CampaignDeath=%d (was %d, the INI says %d); the menu's value wins until the game closes", on ? 1 : 0, was ? 1 : 0,
+                campaignDeathIni ? 1 : 0);
+}
+void SetCampaignRespawnFromMenu(int seconds) {
+    const int was = CampaignRespawnS();
+    InterlockedExchange(&campaignRespawnMenu, coop_bot_death::ClampRespawnS(seconds));
+    InterlockedIncrement(&campaignMenuChanges);
+    gate::Event("bot: the debug menu sets CampaignRespawnSeconds=%d (was %d, the INI says %d); a bot already dead keeps its clock", CampaignRespawnS(), was,
+                campaignRespawnIni);
+}
+// Only where the bots live (solo or the host): a partner's machine knows nothing of the
+// host's switch, so the ghosts there keep their floor (SharedMortal). Never without the
+// death state guard (OnDeathSm): it keeps the death screen and the restart from a bot.
+bool deathGuardReady = false;
+bool CampaignMortal() { return deathGuardReady && CampaignDeathOn() && play::StoryCoop() && (!network || IsHost()); }
+// What every machine knows the same way: a bot's ghost and scripted deaths follow this.
+bool SharedMortal() { return VersusMortal() || NecroMortal(); }
+bool MortalNow() { return SharedMortal() || CampaignMortal(); }
+const char* MortalWhy() {
+    return VersusMortal() ? "in Versus" : NecroMortal() ? "with a necro player in the game" : CampaignMortal() ? "in the campaign (CampaignDeath)" : "while not mortal";
+}
 int mortalState = -1;   // the tick's last answer, for the diagnostics thread
 volatile LONG mortalChanges = 0, zeroHealthBodies = 0;
 void NoteMortal() {
@@ -1197,8 +1352,8 @@ void NoteMortal() {
     if (mortal == mortalState) return;
     mortalState = mortal;
     if (InterlockedIncrement(&mortalChanges) <= 40)
-        gate::Event("bot: mortal=%d (versus=%d necro_in_game=%d local_role=%d): the bots %s", mortal, VersusMortal() ? 1 : 0, NecroInGame() ? 1 : 0,
-                    necro::LocalRole(), mortal ? "can die now" : "never die now");
+        gate::Event("bot: mortal=%d (versus=%d necro_in_game=%d campaign=%d local_role=%d): the bots %s", mortal, VersusMortal() ? 1 : 0, NecroInGame() ? 1 : 0,
+                    CampaignMortal() ? 1 : 0, necro::LocalRole(), mortal ? "can die now" : "never die now");
 }
 // On the survival maps (an MP map visit, a campaign arena) a bot is only put by the
 // leader when it is stuck, never for being far off ([Bot] SurvivalDistanceTeleport).
@@ -1250,7 +1405,10 @@ bool TakesDamage(uint32_t entity, const void* damage) {
     const uint32_t component = hits::FindHealthComponent(entity);
     float current = 0.0f, max = 0.0f;
     if (!component || !Read(component + hits::kHealthCurrent, &current, 4) || !Read(component + hits::kHealthMax, &max, 4) || !(max > 0.0f)) return true;
-    if (current - amount < max * 0.25f) { InterlockedIncrement(&damageBlocked); return false; }
+    if (current - amount < max * 0.25f) {
+        if (!downed::BotFloorHit(entity, amount, current, max)) InterlockedIncrement(&damageBlocked);
+        return false;
+    }
     return true;
 }
 
@@ -1269,11 +1427,12 @@ void __fastcall OnHealthApply(void* component, void*, const void* damage) {
     float before = 0.0f, max = 0.0f;
     const bool ownerRead = Read(c + hits::kComponentOwner, &owner, 4) && owner;
     if (ownerRead && RefuseHitOnHuman(owner, damage, "HealthComponent::HandleDamage")) return;   // the second net behind the player's gate
+    if (ownerRead && downed::OnHealthApply(component, owner, damage)) return;   // a lethal hit that downs, or any hit on a downed body
     const bool ghost = ownerRead && !IsBotEntity(owner) && IsBotGhost(owner);
     const bool bot = ownerRead && (IsBotEntity(owner) || ghost) && Read(c + hits::kHealthCurrent, &before, 4) &&
                      Read(c + hits::kHealthMax, &max, 4) && max > 0.0f && std::isfinite(before);
     healthApplyHook.thiscall<void>(component, damage);
-    if (!bot || MortalNow()) return;
+    if (!bot || (ghost ? SharedMortal() : MortalNow())) return;
     float after = 0.0f;
     if (!Read(c + hits::kHealthCurrent, &after, 4)) return;
     const float floorAt = std::min(before, max * 0.25f);
@@ -1347,12 +1506,25 @@ void __fastcall OnRumblePass(void* dm, void*) {
     for (unsigned i = 0; i < kMaxBots; ++i)
         if (saved[i]) WriteBytes(manager + kPadBase + units[i].controller * kPadSize + kPadConnected, &saved[i], 1);
 }
+// runtime_coop_bot_antics.inc; set by the emotes. A bot that dances with a player holds still:
+// a neutral pad and no look turns until the emote ends, whatever its brain wants.
+extern const char* (*emoteBusy)(unsigned index);
+// The emotes' formation: true while this bot walks to its spot (where to in `to`).
+extern bool (*emoteWalk)(unsigned index, coop_bot::Vec3& to);
+volatile LONG emoteFrozenFrames = 0;
+bool EmoteFrozen(const Unit& unit) { return emoteBusy && unit.entity && emoteBusy(unit.index) != nullptr; }
 void WritePadOf(Unit& unit) {
     u = &unit;
     const uint32_t slot = PadSlot();
     if (!slot) return;
     TracePads(slot);
     Pad p = u->padLive && u->entity ? u->pad : Pad{};
+    if (EmoteFrozen(*u)) {
+        p = Pad{};
+        u->backStep = 0;
+        u->rawStep = 0;
+        InterlockedIncrement(&emoteFrozenFrames);
+    }
     // A kiosk menu reads Back straight from the pad, only while it counts as
     // connected: on for the frames of the press, a clear frame first for the edge.
     if (u->backStep) {
@@ -1695,7 +1867,8 @@ __declspec(noinline) bool EngineSteps(uint32_t entity, uint32_t pad15Before, boo
 
 void Despawn(const char* why);   // below
 volatile LONG necroLeaderWaits = 0;
-void Spawn(uint32_t leader, const Vec3& leaderPos, DWORD now) {
+// `chosen`: a spot picked by the caller (a campaign respawn, CampaignRespawnSpot).
+void Spawn(uint32_t leader, const Vec3& leaderPos, DWORD now, const Vec3* chosen = nullptr) {
     // The bot is spawned from its leader's own template. A necromorph leader (the
     // host on the necro side of a Versus round) has no Player template to lend:
     // 12.10. 00:31 the spawn made a stray NecroPlayer ("not a Player") and the
@@ -1717,11 +1890,11 @@ void Spawn(uint32_t leader, const Vec3& leaderPos, DWORD now) {
     }
     necro::SpawnInfo info{};
     if (!necro::GetSpawnInfo(sim, info, guid)) { InterlockedIncrement(&spawnFailures); gate::Event("bot: no spawn info for the level's Player template"); return; }
-    Vec3 at = SpotNearLeader(leaderPos);
+    Vec3 at = chosen ? *chosen : SpotNearLeader(leaderPos);
     // Versus: back at a spawn point the way a player respawns, near the team; the
     // leader's side when the map has none in use (and always in the campaign)
     bool atPoint = false;
-    if (u->diedAt && VersusMortal()) {
+    if (!chosen && u->diedAt && VersusMortal()) {
         const float toward[3] = {leaderPos.x, leaderPos.y, leaderPos.z};
         float point[3]{};
         if (mpmap::RespawnSpot(toward, point)) {
@@ -1951,6 +2124,7 @@ constexpr float kLeadMax = 0.6f;   // metres
 volatile LONG leadFrames = 0, leadCmSum = 0;
 void Look(const Vec3& from, const Vec3& target, uint32_t block, DWORD now, const Vec3& pointVel = {}) {
     u->lastLookAt = now;
+    if (EmoteFrozen(*u)) return;
     const float dt = LookDt();
     float heading = 0.0f, pitch = 0.0f;
     if (!AimAngles(u->entity, block, heading, pitch)) return;
@@ -2070,7 +2244,8 @@ constexpr uint32_t kSetDesiredItemRva = 0x469EB0, kCountSpareAmmoRva = 0x46C0C0;
 constexpr uint32_t kLineGunVtableRva = 0x17511B8, kJavelinGunVtableRva = 0x1750D98;
 // The other guns (DS2_BOT_WEAPONS_INVENTORY): the Ripper's class is Yoyo, the Detonator's DetonatorGun.
 constexpr uint32_t kPulseRifleVtableRva = 0x1751A00, kRipperVtableRva = 0x1752580, kDetonatorVtableRva = 0x1753100, kSeekerVtableRva = 0x1773780,
-                   kFlamethrowerVtableRva = 0x1753520, kForceGunVtableRva = 0x1753948, kContactBeamVtableRva = 0x1752CE0;
+                   kFlamethrowerVtableRva = 0x1753520, kForceGunVtableRva = 0x1753948, kContactBeamVtableRva = 0x1752CE0,
+                   kRivetGunVtableRva = 0x1778A78;   // RivetGun (ds2_classmap_live_2026-09-17.json, coop_weapon_lookup.h)
 // DS2_BOT_WEAPONS_BATCH_A: the seeker's scope byte +0x420 (stays as it was left),
 // the ripper's hanging blade +0x374, and the level's detonator mines, one list
 // for every player (64 slots at 0x020976B8, count at 0x020979B8).
@@ -2097,6 +2272,7 @@ coop_bot::Gun GunKind(uint32_t gun) {
     if (vtable == base + kFlamethrowerVtableRva) return coop_bot::Gun::Flamethrower;
     if (vtable == base + kForceGunVtableRva) return coop_bot::Gun::ForceGun;
     if (vtable == base + kContactBeamVtableRva) return coop_bot::Gun::ContactBeam;
+    if (vtable == base + kRivetGunVtableRva) return coop_bot::Gun::RivetGun;
     return coop_bot::Gun::Other;
 }
 __declspec(noinline) int SpareRaw(uint32_t player, uint32_t type) {
@@ -2196,7 +2372,14 @@ bool Aiming() {
     return Read(u->entity + kBehaviourFlags, &flags, 4) && (flags & kAimingFlag);
 }
 // Takes the gun in this slot; drops a wish that has not come true in 4 s.
+volatile LONG unarmedRearms = 0, danceSwitchesSkipped = 0;
 void TakeSlot(int slot, DWORD now) {
+    // A dancing bot's upper body is held: a switch then puts the gun away and never draws the new
+    // one, the wish is dropped after 4 s and the bot stands with empty hands (30.11., after dances).
+    if (EmoteFrozen(*u)) {
+        if (slot >= 0) InterlockedIncrement(&danceSwitchesSkipped);
+        return;
+    }
     uint32_t wish = 0;
     Read(u->entity + kDesiredItem, &wish, 4);
     const uint32_t active = ActiveGun();
@@ -2206,6 +2389,13 @@ void TakeSlot(int slot, DWORD now) {
         u->wishSince = 0;
         u->wishGun = 0;
         wish = 0;
+    }
+    // Nothing in hand and nothing asked for: calm phases ask for no slot, so take the first gun.
+    if (slot < 0 && !active && !wish && gunsReady && !downed::Owns(u->entity)) {
+        for (int i = 0; i < coop_bot::kGunSlots; ++i)
+            if (u->slotGun[i]) { slot = i; break; }
+        if (slot >= 0 && InterlockedIncrement(&unarmedRearms) <= 20)
+            gate::Event("bot %u: nothing in hand, takes its gun in slot %d", u->index + 1, slot);
     }
     if (slot < 0 || slot >= coop_bot::kGunSlots || !gunsReady) return;
     const uint32_t gun = u->slotGun[slot];
@@ -2303,6 +2493,19 @@ static const SuitInfo kSuits[] = {
     {"Elite Vintage Suit", {0x38CB37E7, 0x2058CA16, 0x54524542, 0x314D4152}},
     {"Elite Advanced Suit", {0x38CB37E7, 0xAD1B5F9C, 0x54524542, 0x314D4152}},
     {"Hacker Suit", {0x58CB43ED, 0xEDE44FA8, 0x4E4F574B, 0x35373230}},
+    // the Dead Space 1 suits (coop_ds1suits.h): registered only while ds1_ch01 is loaded ([DS1Level] Ds1Suits);
+    // last, so the index and bit of every DS2 suit stays
+    {"Engineering RIG Level 1", {0x4453314C, 0x554E4946, 0x00000001, 0x53554954}},
+    {"Engineering RIG Level 2", {0x4453314C, 0x554E4946, 0x00000002, 0x53554954}},
+    {"Engineering RIG Level 3", {0x4453314C, 0x554E4946, 0x00000003, 0x53554954}},
+    {"Engineering RIG Level 4", {0x4453314C, 0x554E4946, 0x00000004, 0x53554954}},
+    {"Engineering RIG Level 5", {0x4453314C, 0x554E4946, 0x00000005, 0x53554954}},
+    {"Engineering RIG Level 6", {0x4453314C, 0x554E4946, 0x00000006, 0x53554954}},
+    {"DS1 Astronaut Suit", {0x4453314C, 0x554E4946, 0x00000007, 0x53554954}},
+    {"DS1 Obsidian Suit", {0x4453314C, 0x554E4946, 0x00000008, 0x53554954}},
+    {"DS1 Scorpion Suit", {0x4453314C, 0x554E4946, 0x00000009, 0x53554954}},
+    {"DS1 Elite Suit", {0x4453314C, 0x554E4946, 0x0000000A, 0x53554954}},
+    {"DS1 Unitology Suit", {0x4453314C, 0x554E4946, 0x0000000B, 0x53554954}},
 };
 constexpr int kSuitKinds = static_cast<int>(sizeof(kSuits) / sizeof(kSuits[0]));
 const uint32_t* BirthSuitGuid() {
@@ -2995,6 +3198,9 @@ static const GunInfo kGunCatalogue[] = {
     {"SeekerRifle", coop_bot::Gun::SeekerRifle, 0x1773780, {0x45CB0685, 0xDD95DCDA, 0x43534147, 0x4E47494F}, 11000, 8},
     {"ForceGun", coop_bot::Gun::ForceGun, 0x1753948, {0x36C8BC48, 0xED477CBA, 0x44455257, 0x34303245}, 11000, 10},
     {"ContactBeam", coop_bot::Gun::ContactBeam, 0x1752CE0, {0x36C8BC3F, 0xF55615C8, 0x44455257, 0x34303245}, 9000, 11},
+    // the campaign Rivet Gun (GunProxy "RivetGun", unlock 9954AE8F; the Quartermaster has it once
+    // [Loadout] RivetGun unlocked it), last so the catalogue bits of the others stay
+    {"RivetGun", coop_bot::Gun::RivetGun, 0x1778A78, {0x33CB4867, 0x256213EC, 0x4E4F4F4E, 0x32304E41}, 2000, 0},
 };
 constexpr int kGunKinds = static_cast<int>(sizeof(kGunCatalogue) / sizeof(kGunCatalogue[0]));
 uint32_t KioskMachine(uint32_t player, int32_t& state, bool& store);   // "using the kiosks" below
@@ -3511,8 +3717,8 @@ bool InstallGuns(FILE* log) {
 // completed waves, Objective and Hold the Zone after so many minutes of game time.
 using coop_bot_progress::Kind;
 bool progressionWanted = true, modeLoadoutWanted = true;
-float progressWaves[coop_bot_progress::kSteps] = {3, 5, 7, 9}, progressMinutes[coop_bot_progress::kSteps] = {2, 4, 6, 8};
-int progressStagger = 2, progressStaggerSeconds = 45;
+float progressWaves[coop_bot_progress::kSteps] = {1, 2, 3, 5}, progressMinutes[coop_bot_progress::kSteps] = {2, 4, 6, 8};
+int progressStagger = 1, progressStaggerSeconds = 45;
 uint32_t progressSessionSeed = 0;
 constexpr DWORD kProgressCheckMs = 500, kProgressRetryMs = 10000, kProgressGunGraceMs = 15000, kProgressSuitGraceMs = 30000, kProgressSuitWaitMs = 25000;
 constexpr int kProgressTries = 6;
@@ -3546,7 +3752,10 @@ template<class... A> void ProgressEvent(const char* format, A... args) {
     if (InterlockedIncrement(&progressLines) <= 800) gate::Event(format, args...);
 }
 const char* const kProgressSteps[2][coop_bot_progress::kSteps] = {{"cheaper gun", "suit", "expensive gun", "fourth gun"},
-                                                                    {"pulse rifle", "suit", "extra gun", "-"}};
+                                                                    {"first gun", "suit", "second gun", "third gun"}};
+constexpr int kVersusModeId = 4;
+// Mercenaries and Objective: the favourite guns at once (PlanFavorites); Versus keeps a player's kit.
+bool FavoritesKit() { return prun.kind == Kind::Loadout && prun.modeId != kVersusModeId; }
 const char* ProgressStepName(int s) { return kProgressSteps[prun.kind == Kind::Loadout ? 1 : 0][s]; }
 const char* ProgressItemName(int s, int item) {
     if (item < 0) return "none";
@@ -3558,11 +3767,11 @@ struct ProgressModeInfo { Kind kind; int id; const char* name; };
 ProgressModeInfo ProgressModeNow() {
     if (!inLevel) return {Kind::Off, -1, "menu"};
     const bool visit = mpmap::InVisit();
-    if (visit && mpnative::InVersus()) return {Kind::Loadout, 4, "versus"};
+    if (visit && mpnative::InVersus()) return {Kind::Loadout, kVersusModeId, "versus"};
     if (visit && !arena::RunningNow()) {
         switch (InterlockedCompareExchange(&gamemode::mode, 0, 0)) {
             case 1: return {Kind::Loadout, 1, "mercenaries"};
-            case 2: return {Kind::Clock, 2, "objective"};
+            case 2: return {Kind::Loadout, 2, "objective"};   // 28.11.: the kit at once, as in Mercenaries
             case 3: return {Kind::Clock, 3, "zone"};
             default: return {Kind::Waves, 0, "survival"};
         }
@@ -3706,6 +3915,7 @@ uint32_t ProgressBaseGuns(uint32_t carried, uint32_t cutterBit) {
     uint32_t kit = 0;
     if (p.item[0] >= 0) kit |= 1u << p.item[0];
     if (p.item[2] >= 0) kit |= 1u << p.item[2];
+    if (p.item[3] >= 0) kit |= 1u << p.item[3];
     return kit && (carried & kit) == kit ? 0u : cutterBit;
 }
 void ProgressDueText(const ProgressUnit& p, int s, char* out, size_t size) {
@@ -3743,19 +3953,21 @@ void ProgressPlan() {
     p.seed = coop_bot_progress::Mix(progressSessionSeed ^ coop_bot_progress::HashName(u->name) ^ ((u->index + 1) * 0x9E3779B9u) ^
                                     (loadout ? 0u : coop_bot_progress::Mix(prun.number)));
     coop_bot_progress::Rng rng(p.seed);
-    uint32_t taken[3]{}, suitMates = 0;
+    uint32_t taken[3]{};
+    uint64_t suitMates = 0;   // suit indices reach past 31 with the DS1 suits
     for (const Unit& other : units) {
         if (&other == u || other.prog.run != prun.number) continue;
         if (other.prog.item[0] >= 0) taken[0] |= 1u << other.prog.item[0];
         if (other.prog.item[2] >= 0) taken[1] |= 1u << other.prog.item[2];
         if (other.prog.item[3] >= 0) taken[2] |= 1u << other.prog.item[3];
-        if (other.prog.item[1] >= 0) suitMates |= 1u << other.prog.item[1];
+        if (other.prog.item[1] >= 0) suitMates |= uint64_t{1} << other.prog.item[1];
     }
-    const coop_bot_progress::GunPlan g = loadout ? coop_bot_progress::PlanLoadout(rng, u->favorites, u->favoriteCount, taken[1])
-                                                 : coop_bot_progress::PlanProgression(rng, prun.tiers, u->favorites, u->favoriteCount, taken);
+    const coop_bot_progress::GunPlan g = FavoritesKit() ? coop_bot_progress::PlanFavorites(rng, u->favorites, u->favoriteCount, taken[1])
+                                         : loadout      ? coop_bot_progress::PlanLoadout(rng, u->favorites, u->favoriteCount, taken[1])
+                                                        : coop_bot_progress::PlanProgression(rng, prun.tiers, u->favorites, u->favoriteCount, taken);
     p.item[0] = g.gun[0];
     p.item[2] = g.gun[1];
-    p.item[3] = loadout ? -1 : g.gun[2];
+    p.item[3] = loadout && !FavoritesKit() ? -1 : g.gun[2];
     if (u->suitForced >= 0) {
         p.suitOrder[0] = u->suitForced;
         p.suitCount = 1;
@@ -3779,8 +3991,9 @@ void ProgressPlan() {
     char when[4][24];
     for (int s = 0; s < coop_bot_progress::kSteps; ++s) ProgressDueText(p, s, when[s], sizeof(when[s]));
     if (loadout)
-        ProgressEvent("bot %u (%s): %s kit (seed %08X): suit %s, %s + %s", u->index + 1, u->name, prun.mode, p.seed, ProgressItemName(1, p.item[1]),
-                      ProgressItemName(0, p.item[0]), ProgressItemName(2, p.item[2]));
+        ProgressEvent("bot %u (%s): %s kit (seed %08X%s): suit %s, %s + %s + %s", u->index + 1, u->name, prun.mode, p.seed,
+                      FavoritesKit() ? ", favourites first" : "", ProgressItemName(1, p.item[1]), ProgressItemName(0, p.item[0]), ProgressItemName(2, p.item[2]),
+                      ProgressItemName(3, p.item[3]));
     else
         ProgressEvent("bot %u (%s): %s plan run %u (seed %08X): %s %s %s, suit %s %s, %s %s %s, %s %s %s", u->index + 1, u->name, prun.mode, prun.number, p.seed,
                       ProgressStepName(0), ProgressItemName(0, p.item[0]), when[0], ProgressItemName(1, p.item[1]), when[1], ProgressStepName(2),
@@ -3828,7 +4041,8 @@ bool ProgressBusy(int s, DWORD grace, DWORD now) {
 int ProgressAlternative(int s, uint32_t carried, uint32_t qm) {
     const ProgressUnit& p = u->prog;
     uint32_t pool = 0;
-    if (prun.kind == Kind::Loadout) pool = s == 2 ? coop_bot_progress::kAllGuns & ~(1u << coop_bot_progress::kPulseRifle) : 0u;
+    if (FavoritesKit()) pool = coop_bot_progress::kAllGuns & ~(1u << coop_bot_progress::kCutter);
+    else if (prun.kind == Kind::Loadout) pool = s == 2 ? coop_bot_progress::kAllGuns & ~(1u << coop_bot_progress::kPulseRifle) : 0u;
     else pool = (s == 0 ? prun.tiers.cheap : s == 2 ? prun.tiers.expensive : prun.tiers.cheap | prun.tiers.expensive) & ~(1u << coop_bot_progress::kCutter);
     pool &= ~carried;
     for (int k = 0; k < coop_bot_progress::kSteps; ++k)
@@ -4027,7 +4241,7 @@ void InstallProgression(FILE* log, const std::string& ini) {
     coop_bot_progress::ParseList(text, progressWaves, coop_bot_progress::kSteps);
     GetPrivateProfileStringA("Bot", "ProgressionMinutes", "", text, sizeof(text), f);
     coop_bot_progress::ParseList(text, progressMinutes, coop_bot_progress::kSteps);
-    const int stagger = static_cast<int>(GetPrivateProfileIntA("Bot", "ProgressionStagger", 2, f));
+    const int stagger = static_cast<int>(GetPrivateProfileIntA("Bot", "ProgressionStagger", 1, f));
     progressStagger = stagger < 0 ? 0 : (stagger > 5 ? 5 : stagger);
     const int seconds = static_cast<int>(GetPrivateProfileIntA("Bot", "ProgressionStaggerSeconds", 45, f));
     progressStaggerSeconds = seconds < 0 ? 0 : (seconds > 600 ? 600 : seconds);
@@ -4042,8 +4256,8 @@ void InstallProgression(FILE* log, const std::string& ini) {
                  progressionWanted ? 1 : 0, modeLoadoutWanted ? 1 : 0, progressWaves[0], progressWaves[1], progressWaves[2], progressWaves[3], progressMinutes[0],
                  progressMinutes[1], progressMinutes[2], progressMinutes[3], progressStagger, progressStaggerSeconds, progressSessionSeed,
                  seed ? "fixed" : "new each session", gunsReadyToBuy ? 1 : 0, ownSuits ? 1 : 0);
-    std::fprintf(log, "bot progression steps: Mercenaries and Versus at once (suit, Pulse Rifle, one more gun); survival, arenas, Objective and Hold the Zone: "
-                      "cheaper gun, suit, expensive gun, fourth gun; never in the campaign\n");
+    std::fprintf(log, "bot progression steps: Mercenaries and Objective at once (suit, three guns, the favourites first); Versus at once (suit, Pulse Rifle, "
+                      "one more gun); survival, arenas and Hold the Zone: cheaper gun, suit, expensive gun, fourth gun; never in the campaign\n");
 }
 
 // [Bot] InfiniteAmmo=1: a bot never runs dry. Its reserve for each gun it
@@ -4151,7 +4365,17 @@ volatile LONG contextSkips = 0, kioskVisits = 0, kioskEntries = 0, kioskExits = 
 // the leader is not; pops only against pushes held back, per id.
 constexpr uint32_t kContextPushSites[] = {0xAE4B20, 0x4AAE6F, 0xAC4527, 0xAD6A20, 0xAE1C10};
 constexpr uint32_t kContextPopSites[] = {0x4AAE0E, 0x4A5683, 0xAD3E81, 0xAC4671, 0xACE5FF, 0xAD6A90, 0xAD6C24, 0xAD6C42, 0xADC7D1, 0x49E766};
-volatile LONG contextLines = 0, contextKept = 0, contextByBot = 0, contextBotLines = 0;
+volatile LONG contextLines = 0, contextKept = 0, contextByBot = 0, contextBotLines = 0, contextBotPopsUnmatched = 0;
+// Pushes held back per machine and id (see SkipBotContext).
+struct HeldContext {
+    uint32_t machine, id;
+    int count;
+    uint32_t owner;
+    DWORD at;
+};
+constexpr int kHeldContexts = 32;
+HeldContext heldContexts[kHeldContexts]{};
+volatile LONG contextHeldFull = 0;
 uint32_t KioskMachine(uint32_t player, int32_t& state, bool& store);
 bool BotAtKiosk() {
     for (const Unit& unit : units)
@@ -4163,22 +4387,65 @@ extern "C" bool __cdecl SkipBotContext() {
     bool push = false, pop = false;
     for (uint32_t k : kContextPushSites) push = push || k == site;
     for (uint32_t k : kContextPopSites) pop = pop || k == site;
-    // Any push or pop from a bot's code, kiosk site or not: the stacks are shared
-    // with the human's keyboard and mouse, and a pop takes whatever is on top.
-    // Owner checked in esi and ebx, as the entity or a machine's owner at +0x50.
-    {
-        uint32_t who = 0;
-        for (const uint32_t reg : {contextEsi, contextEbx}) {
-            uint32_t owner = 0;
-            if (!who && reg && WasBot(reg)) who = reg;
-            else if (!who && reg && Read(reg + kBenchOwner, &owner, 4) && WasBot(owner)) who = owner;
+    // Any push or pop from a bot's machine, kiosk site or not: the stack is shared
+    // with the human's keyboard and mouse, and a pop (0x00832C40) lowers whatever
+    // entry is on top, not the one it pushed. A bot's aim state pushes context 11
+    // (0x004661C0) and pops it when it stops aiming; that pop lowered the context the
+    // human had pushed on top meanwhile (his alt fire). So a push from a machine
+    // (esi) owned by a live bot is held back and remembered by machine and id; the
+    // matching pop of that machine is held back too, even if the bot is gone by then.
+    // Only esi decides (ebx is often unrelated), only current bots count (a freed
+    // bot's address may come back as the human's new body), the leader never.
+    // Only contexts of group 0 (keyboard and mouse; context table at manager +0x1C,
+    // 12 bytes each, group at +8) are touched: group 1 (13 and 15) may serve the pads
+    // the bots play with.
+    uint32_t contextManager = 0, contextTable = 0, contextGroup = 1;
+    if (contextId < 16 && Read(base + kContextStackRva, &contextManager, 4) && contextManager && Read(contextManager + 0x1C, &contextTable, 4) && contextTable)
+        Read(contextTable + contextId * 12 + 8, &contextGroup, 4);
+    if (contextId < 16 && contextEsi && contextGroup == 0) {
+        uint32_t owner = 0;
+        if (!IsBotEntity(contextEsi)) Read(contextEsi + kBenchOwner, &owner, 4);
+        const uint32_t who = IsBotEntity(contextEsi) ? contextEsi : owner;
+        const bool liveBot = who && IsBotEntity(who) && who != Leader();
+        int slot = -1;
+        for (int i = 0; i < kHeldContexts; ++i)
+            if (heldContexts[i].machine == contextEsi && heldContexts[i].id == contextId) { slot = i; break; }
+        bool hold = false;
+        if (contextIsPush && liveBot) {
+            if (slot < 0) {
+                // entries of bots that died while aiming never get their pop; free those after 10 s
+                const DWORD now = GetTickCount();
+                for (HeldContext& held : heldContexts)
+                    if (held.machine && !IsBotEntity(held.owner) && now - held.at > 10000) held = {};
+                for (int i = 0; i < kHeldContexts && slot < 0; ++i)
+                    if (!heldContexts[i].machine) slot = i;
+                if (slot >= 0) heldContexts[slot] = {contextEsi, contextId, 0, who, now};
+            }
+            if (slot >= 0) { ++heldContexts[slot].count; hold = true; }
+            else InterlockedIncrement(&contextHeldFull);   // table full: the push goes through, so does its pop
+        } else if (contextIsPush && slot >= 0) {
+            heldContexts[slot] = {};   // a bot's machine freed while held; this address belongs to someone else now
+        } else if (!contextIsPush) {
+            // a kiosk pops from another object than the machine that pushed (owner at +0x50 still the bot)
+            if (slot < 0 && liveBot)
+                for (int i = 0; i < kHeldContexts && slot < 0; ++i)
+                    if (heldContexts[i].machine && heldContexts[i].id == contextId) slot = i;
+            if (slot >= 0) {
+                if (--heldContexts[slot].count <= 0) heldContexts[slot] = {};
+                hold = true;
+            } else if (liveBot) {
+                InterlockedIncrement(&contextBotPopsUnmatched);   // its push went through before; the pop keeps the stack balanced
+            }
         }
-        if (who) {
+        if (hold) {
             InterlockedIncrement(&contextByBot);
-            if (!push && !pop && InterlockedIncrement(&contextBotLines) <= 40)
-                gate::Event("bot input context %s %u from %08X by bot %08X (not a kiosk site): passed, kiosk_bot=%d", contextIsPush ? "push" : "pop",
-                            contextId, site, who, BotAtKiosk() ? 1 : 0);
+            InterlockedIncrement(&contextSkips);
         }
+        if ((hold || liveBot) && InterlockedIncrement(&contextBotLines) <= 40)
+            gate::Event("bot input context %s %u from %08X, machine %08X of bot %08X: %s", contextIsPush ? "push" : "pop", contextId, site, contextEsi, who,
+                        hold ? "held back" : "passed (no push of this machine was held back)");
+        if (hold) return true;
+        if (liveBot) return false;
     }
     if ((!push && !pop) || contextId >= 16) return false;
     uint32_t owner = 0;
@@ -5344,8 +5611,53 @@ constexpr uint32_t kTkSmState = 0x0C, kTkSmStateTime = 0x30;
 constexpr int32_t kTkStateHold = 4, kTkStateHoldToRelease = 6;
 safetyhook::InlineHook tkTransitionHook;
 volatile LONG tkForcedLaunches = 0, tkForcedHold = 0, tkForcedRelease = 0, tkLaunchOtherState = 0, tkLaunchLines = 0;
+void NoteHumanTk(uintptr_t sm, uint32_t transition, uint32_t result);   // the kinesis attempt trace, below
+// The human's grab stuck (30.11., 9 of 9 attempts "ended without success or failure", up to 5.8 s):
+// state 1 leaves only on transition 13, which is the base IsAnimDone(4) (0x015EC900 ->
+// Animated::IsAnimDone 0x0074D440): the fourth layer node in the Animated's chain (+0x194, next
+// at +0x128) must be empty (+0x24 <= 1) or carry a done flag (+0x10 & 0x2000003). That layer never
+// finished. After TkGrabFinishMs in state 1 the finish goes through; the layers are logged.
+constexpr uint32_t kTkFinishTransition = 13, kAnimLayerRoot = 0x194, kAnimLayerNext = 0x128;
+DWORD tkGrabFinishMs = 900;
+volatile LONG tkGrabsFinished = 0, tkGrabLines = 0;
+int AnimLayers(uint32_t entity, char* out, size_t size) {
+    uint32_t node = 0;
+    size_t used = 0;
+    out[0] = 0;
+    if (!Read(entity + kAnimLayerRoot, &node, 4)) return 0;
+    int depth = 0;
+    for (; node && depth < 8; ++depth) {
+        uint32_t flags = 0, anim = 0, next = 0;
+        float t1c = 0.0f, t20 = 0.0f, t24 = 0.0f;
+        if (!Read(node + 0x10, &flags, 4) || !Read(node + 0x14, &anim, 4) || !Read(node + 0x1C, &t1c, 4) || !Read(node + 0x20, &t20, 4) || !Read(node + 0x24, &t24, 4) ||
+            !Read(node + kAnimLayerNext, &next, 4))
+            break;
+        const int wrote = std::snprintf(out + used, size - used, "%s%d:%08X f%08X %.1f/%.1f/%.1f", depth ? " | " : "", depth, anim, flags, t1c, t20, t24);
+        if (wrote < 0 || static_cast<size_t>(wrote) >= size - used) break;
+        used += static_cast<size_t>(wrote);
+        node = next;
+    }
+    return depth;
+}
 uint32_t __fastcall OnTkTransition(void* sm, void*, uint32_t a, uint32_t b, uint32_t transition, uint32_t d) {
-    const uint32_t result = tkTransitionHook.thiscall<uint32_t>(sm, a, b, transition, d);
+    uint32_t result = tkTransitionHook.thiscall<uint32_t>(sm, a, b, transition, d);
+    NoteHumanTk(reinterpret_cast<uintptr_t>(sm), transition, result & 0xFF);
+    if (transition == kTkFinishTransition && !(result & 0xFF) && tkGrabFinishMs) {
+        uint32_t owner = 0;
+        int32_t state = -1;
+        float inState = 0.0f;
+        const uintptr_t m = reinterpret_cast<uintptr_t>(sm);
+        if (Read(m + tk::kSmOwner, &owner, 4) && owner && owner == LocalCampaignPlayer() && Read(m + kTkSmState, &state, 4) && state == 1 &&
+            Read(m + kTkSmStateTime, &inState, 4) && std::isfinite(inState) && inState * 1000.0f >= static_cast<float>(tkGrabFinishMs)) {
+            InterlockedIncrement(&tkGrabsFinished);
+            if (InterlockedIncrement(&tkGrabLines) <= 12) {
+                char layers[512];
+                AnimLayers(owner, layers, sizeof(layers));
+                gate::Event("bot kinesis: the human's grab waited %.2f s for its animation layer 4 and goes on; layers (anim, flags, times): %s", inState, layers);
+            }
+            return (result & ~0xFFu) | 1u;
+        }
+    }
     if (transition != kTkLaunchTransition || (result & 0xFF)) return result;
     uint32_t owner = 0, body = 0;
     const uintptr_t machine = reinterpret_cast<uintptr_t>(sm);
@@ -6885,8 +7197,8 @@ void HideUnit() {
     u->hiddenBody = u->entity;
     u->hiddenBodyVt = vtable;
     const uint32_t item = cutscene::ActiveItem(u->entity), helmet = cutscene::Helmet(u->entity);
-    if (item && cutscene::Hide(item, u->hiddenItemVt)) u->hiddenItem = item;
-    if (helmet && cutscene::Hide(helmet, u->hiddenHelmetVt)) u->hiddenHelmet = helmet;
+    if (item && cutscene::HideQuiet(item, u->hiddenItemVt)) u->hiddenItem = item;   // quiet: no effect left behind
+    if (helmet && cutscene::HideQuiet(helmet, u->hiddenHelmetVt)) u->hiddenHelmet = helmet;
     InterlockedIncrement(&sceneHides);
 }
 // Shown only while it is still the same living body (a new body after a respawn
@@ -6894,8 +7206,8 @@ void HideUnit() {
 void ShowUnit() {
     if (!u->hiddenBody) return;
     if (u->entity == u->hiddenBody && Alive(u->entity)) {
-        if (u->hiddenItem && cutscene::ActiveItem(u->entity) == u->hiddenItem) cutscene::Show(u->hiddenItem, u->hiddenItemVt);
-        if (u->hiddenHelmet && cutscene::Helmet(u->entity) == u->hiddenHelmet) cutscene::Show(u->hiddenHelmet, u->hiddenHelmetVt);
+        if (u->hiddenItem && cutscene::ActiveItem(u->entity) == u->hiddenItem) cutscene::ShowQuiet(u->hiddenItem, u->hiddenItemVt);
+        if (u->hiddenHelmet && cutscene::Helmet(u->entity) == u->hiddenHelmet) cutscene::ShowQuiet(u->hiddenHelmet, u->hiddenHelmetVt);
         cutscene::Show(u->hiddenBody, u->hiddenBodyVt);
         InterlockedIncrement(&sceneShows);
     }
@@ -7012,8 +7324,50 @@ void HoldInLift(const Vec3& spot, DWORD now, const char* why, bool inCabin) {
     InterlockedIncrement(&liftHolds);
     gate::Event("bot %u: %s, in a lift cabin: stands still for %lu ms", u->index + 1, why, static_cast<unsigned long>(liftHoldMs));
 }
+// The leader calls every bot to him (two short presses of the shop's pad button,
+// runtime_coop_shop.inc). Each bot answers once, when it is not in a kiosk, a kinesis throw or
+// a lift hold and he is not climbing. Only onto free floor by him (CatchUpSpot found a nav mesh
+// spot he can see): with no room it tries again every half second, and a call older than 5 s is
+// dropped rather than putting the bot inside him. An order to hold stays as it was.
+volatile LONG summonEpoch = 0, summonsAnswered = 0, summonsDropped = 0, summonsNoRoom = 0;
+DWORD summonAt = 0;
+void Summon() {
+    summonAt = GetTickCount();
+    const LONG epoch = InterlockedIncrement(&summonEpoch);
+    gate::Event("bot: the leader calls every bot to him (call %ld)", epoch);
+}
+bool SummonTick(const Vec3& self, const Vec3& leaderPos, DWORD now) {
+    const LONG epoch = InterlockedCompareExchange(&summonEpoch, 0, 0);
+    if (u->summonSeen == epoch) return false;
+    if (now - summonAt > 5000) {
+        u->summonSeen = epoch;
+        InterlockedIncrement(&summonsDropped);
+        gate::Event("bot %u: the leader's call dropped, no free floor by him within 5 s", u->index + 1);
+        return false;
+    }
+    if (u->kioskVisit != KioskStep::None || u->tkStep != TkStep::None || leaderBusy || (u->liftHoldUntil && now < u->liftHoldUntil)) return false;
+    if (coop_bot::Distance(self, leaderPos) < 3.0f) { u->summonSeen = epoch; return false; }
+    if (u->summonTryAt && now - u->summonTryAt < 500) return false;
+    u->summonTryAt = now ? now : 1;
+    const LONG offMeshBefore = InterlockedCompareExchange(&catchUpsOffMesh, 0, 0);
+    const Vec3 spot = CatchUpSpot(leaderPos);
+    if (InterlockedCompareExchange(&catchUpsOffMesh, 0, 0) != offMeshBefore) {
+        InterlockedIncrement(&summonsNoRoom);
+        return false;   // only his own spot was left
+    }
+    u->summonSeen = epoch;
+    u->summonTryAt = 0;
+    if (!MoveEntity(u->entity, spot)) return false;
+    u->steer.Reset();
+    InterlockedIncrement(&summonsAnswered);
+    gate::Event("bot %u: called by the leader: %.1f m from him before, now at (%.1f %.1f %.1f)", u->index + 1, coop_bot::Distance(self, leaderPos), spot.x, spot.y, spot.z);
+    HoldInLift(spot, now, "called by the leader", false);
+    u->farSince = u->cabinMissSince = 0;
+    return true;
+}
 // Far from the leader for a while, or left outside his lift: to him.
 void CatchUpTick(const Vec3& self, const Vec3& leaderPos, DWORD now) {
+    if (SummonTick(self, leaderPos, now)) return;
     if (u->holding && autoTeleport && (u->catchUpPending || u->zgWantsCatchUp || u->farSince || u->cabinMissSince)) InterlockedIncrement(&holdCatchUpsSkipped);
     if (u->holding) u->catchUpPending = u->zgWantsCatchUp = false;   // told to stay: no catch-up of any kind
     if (!autoTeleport || u->holding || u->kioskVisit != KioskStep::None || u->tkStep != TkStep::None || leaderBusy ||
@@ -7351,11 +7705,23 @@ struct AltGate {
     bool open = false, first = false;
     DWORD openAt = 0;
     LONG calls = 0, passes = 0;
-    uint32_t item = 0, wish = 0, behaviour = 0;
-    int ready = -1, altType = -1, just = -1;
+    uint32_t item = 0, wish = 0, behaviour = 0, bits = 0;
+    int ready = -1, altType = -1, just = -1, held = -1, aimAll = -1;
+    // the type 1 gate (0x00872D20, the plasma cutter's kind): its calls, passes and inputs
+    LONG calls1 = 0, passes1 = 0;
+    int ready1 = -1, pressMode = -1, check1 = -1;
+    uint32_t itemFlags = 0;
+    // the ammo test 0x00DB0E60: clip +0x39C against [desc+0x314] (alt) and [desc+0x310], or the
+    // item's owner (SafePtr +0x240) a Player with +0x3DC bit 22 (endless ammo)
+    int32_t clip = -1, altNeed = -1, need = -1;
+    uint32_t owner = 0, ownerFlags = 0;
+    int ownerIs = -1;   // 0 the leader, 1 a bot, 2 someone else
 };
 AltGate altGate;
 uint32_t altLeader = 0;
+// The human's gun around a press: the time since its last shot and alt shot (game clock, ms)
+// and, for the cutter, its blade target (+0x424, 1 horizontal).
+struct GunMark { uint32_t gun = 0; int32_t fireAgo = -1, altAgo = -1; int blade = -1; };
 struct AltPress {
     bool pending = false;
     DWORD at = 0;
@@ -7364,11 +7730,37 @@ struct AltPress {
     unsigned long long lowerSeen = 0;
     int ctx[2]{-2, -2};
     uint32_t depth[2]{};
-    char bots[200] = "";
+    char bots[280] = "";
+    GunMark gun;   // filled at the press (MarkGun, below)
+    int32_t upper = -1;
+    uint32_t perm = 0;
+    uint64_t bits = 0;   // the whole behaviour word (64 bits)
+    uint32_t controller = 0xFF;
+    LONG panels = 0, muteBits = 0;
+    bool focused = true;
 };
-AltPress altPress;
+AltPress altPress, tkPress;
+coop_input_trace::Budget altBudget, tkBudget, tkAttemptBudget;
+struct AltLate { bool pending = false; DWORD at = 0; LONG n = 0; int32_t altAgo = -1; int blade = -1; };
+AltLate altLate;
+volatile LONG tkPresses = 0, tkLogged = 0;
+bool tkLast = false;
 volatile LONG altPresses = 0, altLogged = 0, altGatePasses = 0;
 uint16_t altLast15 = 0;
+// The alt fire event as the game asks it (ControllerManager +0x10 IsEventActive) on the
+// leader's own controller: on the keyboard alt fire is no pad bit.
+// slot 0x10 asks "active", 0x14 "just became active"
+bool EventOn(uint32_t player, uint32_t event, uint32_t slot) {
+    __try {
+        uint32_t cm = 0, vt = 0, fn = 0, ctrl = 15;
+        Read(player + kPlayerController, &ctrl, 4);
+        if (!Read(base + kControllerManagerRva, &cm, 4) || !cm || !Read(cm, &vt, 4) || !Read(vt + slot, &fn, 4) || !fn) return false;
+        return reinterpret_cast<bool(__thiscall*)(void*, uint32_t, uint32_t)>(fn)(reinterpret_cast<void*>(static_cast<uintptr_t>(cm)), ctrl & 0xFF, event);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+bool AltHeld(uint32_t player) { return EventOn(player, kAltFireEvent, 0x10); }
 uint16_t Pad15Buttons() {
     uint32_t dm = 0;
     uint16_t b = 0;
@@ -7397,6 +7789,12 @@ __declspec(noinline) void AltGateInputs(uint32_t player, AltGate& g) {
         if (g.item && Read(g.item, &vt, 4) && Read(vt + 0x250, &fn, 4) && fn)
             g.ready = reinterpret_cast<bool(__thiscall*)(void*)>(fn)(reinterpret_cast<void*>(static_cast<uintptr_t>(g.item))) ? 1 : 0;
         if (g.item && Read(g.item + 0xC, &desc, 4) && desc && Read(desc + 0x1D4, &type, 4)) g.altType = type;
+        // the gate (0x008730B0) also needs: no desired item (+0x424), behaviour bits 4, 5 and 13 clear,
+        // and aiming (bit 7) or the global byte 0x02087321 for the event check
+        Read(player + kBehaviour, &g.bits, 4);
+        unsigned char aimAll = 0;
+        if (Read(base + 0x1C87321, &aimAll, 1)) g.aimAll = aimAll;
+        g.held = AltHeld(player) ? 1 : 0;
         uint32_t cm = 0, ctrl = 15;
         Read(player + kPlayerController, &ctrl, 4);
         if (Read(base + kControllerManagerRva, &cm, 4) && cm && Read(cm, &vt, 4) && Read(vt + 0x14, &fn, 4) && fn)
@@ -7408,7 +7806,7 @@ __declspec(noinline) void AltGateInputs(uint32_t player, AltGate& g) {
 bool __cdecl OnAltGate(uint32_t player) {
     const bool result = altGateHook.ccall<bool>(player);
     if (altTrace && player && player == altLeader) {
-        if (Pad15Buttons() & kAltFire) {
+        if (AltHeld(player)) {
             if (!altGate.open) { altGate = AltGate{}; altGate.open = true; altGate.openAt = GetTickCount(); }
             ++altGate.calls;
             if (result) { ++altGate.passes; InterlockedIncrement(&altGatePasses); }
@@ -7419,10 +7817,219 @@ bool __cdecl OnAltGate(uint32_t player) {
     }
     return result;
 }
+// Alt fire of type 1 weapons: cdecl(player, check type), item +0x314 bit 12 picks the ready
+// test (vtable +0x254 or +0x250), +0x25C picks a press (0x00872B40) or a hold (0x00872B90).
+constexpr uint32_t kAltGate1Rva = 0x472D20;
+safetyhook::InlineHook altGate1Hook;
+__declspec(noinline) void AltGate1Inputs(uint32_t player, AltGate& g) {
+    __try {
+        uint32_t ref = 0, item = 0, vt = 0, fn = 0;
+        Read(player + kActiveItem, &ref, 4);
+        item = ref ? ref - 0x10 : 0;
+        if (!item || !Read(item, &vt, 4)) return;
+        Read(item + 0x314, &g.itemFlags, 4);
+        if (Read(vt + ((g.itemFlags >> 12) & 1u ? 0x254 : 0x250), &fn, 4) && fn)
+            g.ready1 = reinterpret_cast<bool(__thiscall*)(void*)>(fn)(reinterpret_cast<void*>(static_cast<uintptr_t>(item))) ? 1 : 0;
+        if (Read(vt + 0x25C, &fn, 4) && fn)
+            g.pressMode = reinterpret_cast<bool(__thiscall*)(void*)>(fn)(reinterpret_cast<void*>(static_cast<uintptr_t>(item))) ? 1 : 0;
+        uint32_t desc = 0, ownerRef = 0;
+        Read(item + kGunClip, &g.clip, 4);
+        if (Read(item + 0xC, &desc, 4) && desc) { Read(desc + 0x314, &g.altNeed, 4); Read(desc + 0x310, &g.need, 4); }
+        if (Read(item + 0x240, &ownerRef, 4) && ownerRef > 0x10010) {
+            g.owner = ownerRef - 0x10;
+            Read(g.owner + kPlayerFlags, &g.ownerFlags, 4);
+            g.ownerIs = g.owner == player ? 0 : IsBotEntity(g.owner) ? 1 : 2;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+bool __cdecl OnAltGate1(uint32_t player, bool check) {
+    const bool result = altGate1Hook.ccall<bool>(player, check);
+    if (altTrace && player && player == altLeader && AltHeld(player)) {
+        if (!altGate.open) { altGate = AltGate{}; altGate.open = true; altGate.openAt = GetTickCount(); }
+        ++altGate.calls1;
+        if (result) ++altGate.passes1;
+        if (altGate.check1 < 0) { altGate.check1 = check ? 1 : 0; AltGate1Inputs(player, altGate); }
+        if (!altGate.first) { altGate.first = true; AltGateInputs(player, altGate); }
+    }
+    return result;
+}
+// 28.11.: alt fire passed its gate on most presses and still did nothing, kinesis never grabbed.
+// Both are decided by the Player's upper body machine (PlayerUpperBodySM, vtable 0x01B27030,
+// factory 0x0087D780). Its CheckTransition (0x008A0DA0, thiscall(sm, a, dt, id, data), ret 0x10)
+// is asked once per transition of the current state (+0x0C); a true answer switches the state
+// right away and the new state's checks follow in the same update (StateMachine::Update
+// 0x013E2CF0, at most 25 switches). State table read from a dump: 0 idle, 1 fire choice, 2/3
+// UseItem, 4 AltUseItem, 5 FireStasis, 6 FireTK, 7 SwitchItem, 8 Reload, 9 Pain. Ids: 0xC idle to
+// choice (alt gate, check 0), 0xD choice to AltUseItem (check 1), 0xE stasis, 0xF kinesis
+// (0x0087EB60: +0x444 bit 1, aiming, time in state, then 0x00873B60: +0x3D8 bit 4, stasis energy
+// against the tuning's +0x460, "tk" just pressed), 1 back to idle once the child machine (+0x20)
+// is gone, 0x15 back when +0x444 bit 0 drops, 0x1C back on +0x3DC bit 10 or when aiming ends.
+// While the human holds alt fire or kinesis every check of his machine is kept (repeats merged).
+constexpr uint32_t kUpperCheckRva = 0x4A0DA0, kUpperOwner = 0x50, kUpperState = 0x0C, kUpperChild = 0x20, kUpperTime = 0x30;
+constexpr uint32_t kTkEvent = 0x00741CF7u, kPlayerPermissions = 0x444, kPlayerModules = 0x3D8, kTuningRva = 0x1C87C38, kTkNeed = 0x460;
+constexpr uint32_t kGameClockRva = 0x1C4D3C0, kGunFiredAt = 0x318, kGunAltFiredAt = 0x31C;
+safetyhook::InlineHook upperCheckHook;
+bool upperTraceOn = false;
+struct UpperStep { unsigned char state, id, result, child; uint16_t repeats, ms; };
+struct UpperTrace {
+    bool open = false;
+    DWORD openAt = 0;
+    int steps = 0;
+    LONG dropped = 0;
+    UpperStep step[40]{};
+    uint32_t childVt[2]{};   // the child machine's vtable seen in AltUseItem (4) and FireTK (6)
+    unsigned char childPath[2][12]{};   // the child machine's states (+0x0C) in AltUseItem and FireTK, changes only
+    int childSteps[2]{};
+    int tkChecked = 0, tkResult = -1, tkJust = -1;
+    uint32_t tkPerm = 0, tkBehaviour = 0, tkModules = 0, tkFlags = 0;
+    float tkEnergy = -1.0f, tkNeed = -1.0f, tkTime = -1.0f;
+};
+UpperTrace upperTrace;
+volatile LONG upperChecks = 0;
+__declspec(noinline) void UpperTkInputs(uintptr_t sm, uint32_t owner, UpperTrace& t) {
+    __try {
+        Read(owner + kPlayerPermissions, &t.tkPerm, 4);
+        Read(owner + kBehaviour, &t.tkBehaviour, 4);
+        Read(owner + kPlayerModules, &t.tkModules, 4);
+        Read(owner + kPlayerFlags, &t.tkFlags, 4);
+        Read(sm + kUpperTime, &t.tkTime, 4);
+        const uint32_t health = HealthOf(owner);
+        if (health) Read(health + kStasisEnergy, &t.tkEnergy, 4);
+        uint32_t tuning = 0, attrs = 0;
+        if (Read(base + kTuningRva, &tuning, 4) && tuning && Read(tuning + 0xC, &attrs, 4) && attrs) Read(attrs + kTkNeed, &t.tkNeed, 4);
+        t.tkJust = EventOn(owner, kTkEvent, 0x14) ? 1 : 0;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+void UpperNote(uintptr_t sm, uint32_t owner, uint32_t id, uint32_t result) {
+    static DWORD heldAt = 0;
+    static bool held = false, tkHeld = false;
+    const DWORD now = GetTickCount();
+    if (now != heldAt) {   // the controller is asked once per millisecond, not per check
+        heldAt = now;
+        tkHeld = EventOn(owner, kTkEvent, 0x10);
+        const bool was = held;
+        held = tkHeld || AltHeld(owner);
+        if (held && !was) { upperTrace = UpperTrace{}; upperTrace.open = true; upperTrace.openAt = now; }
+        if (!held) upperTrace.open = false;
+    }
+    if (!upperTrace.open) return;
+    InterlockedIncrement(&upperChecks);
+    int32_t state = -1;
+    uint32_t child = 0;
+    Read(sm + kUpperState, &state, 4);
+    Read(sm + kUpperChild, &child, 4);
+    UpperTrace& t = upperTrace;
+    const UpperStep s{static_cast<unsigned char>(state & 0xFF), static_cast<unsigned char>(id & 0xFF), static_cast<unsigned char>(result ? 1 : 0),
+                      static_cast<unsigned char>(child ? 1 : 0), 1, static_cast<uint16_t>(now - t.openAt > 0xFFFF ? 0xFFFF : now - t.openAt)};
+    UpperStep* last = t.steps ? &t.step[t.steps - 1] : nullptr;
+    if (last && last->state == s.state && last->id == s.id && last->result == s.result && last->child == s.child) {
+        if (last->repeats < 0xFFFF) ++last->repeats;
+    } else if (t.steps < 40) {
+        t.step[t.steps++] = s;
+    } else {
+        ++t.dropped;
+    }
+    if (child && (state == 4 || state == 6)) {
+        const int k = state == 6;
+        uint32_t vt = 0;
+        int32_t childState = -1;
+        if (Read(child, &vt, 4) && !t.childVt[k]) t.childVt[k] = vt - static_cast<uint32_t>(base);
+        if (Read(child + kUpperState, &childState, 4) && t.childSteps[k] < 12 &&
+            (!t.childSteps[k] || t.childPath[k][t.childSteps[k] - 1] != static_cast<unsigned char>(childState & 0xFF)))
+            t.childPath[k][t.childSteps[k]++] = static_cast<unsigned char>(childState & 0xFF);
+    }
+    if (id == 0xF && tkHeld && !t.tkChecked++) {
+        t.tkResult = result ? 1 : 0;
+        UpperTkInputs(sm, owner, t);
+    } else if (id == 0xF && tkHeld && result && t.tkResult == 0) {
+        t.tkResult = 1;   // passed later in the same hold
+    }
+}
+uint32_t __fastcall OnUpperCheck(void* sm, void*, uint32_t a, uint32_t dt, uint32_t id, uint32_t data) {
+    const uint32_t result = upperCheckHook.thiscall<uint32_t>(sm, a, dt, id, data);
+    if (upperTraceOn && altLeader) {
+        uint32_t owner = 0;
+        const uintptr_t m = reinterpret_cast<uintptr_t>(sm);
+        if (Read(m + kUpperOwner, &owner, 4) && owner == altLeader) UpperNote(m, owner, id, result & 0xFF);
+    }
+    return result;
+}
+// "0:C+ 1:D+ 4:1+c0 0:Cx3": state:id, + passed, - refused, c0 no child machine, xN repeats, @ms
+void FormatSteps(const UpperStep* step, int steps, LONG dropped, bool childMark, char* out, size_t size) {
+    size_t at = 0;
+    out[0] = 0;
+    for (int i = 0; i < steps && at + 32 < size; ++i) {
+        const UpperStep& s = step[i];
+        const int n = std::snprintf(out + at, size - at, "%s%u:%X%c%s", i ? " " : "", s.state, s.id, s.result ? '+' : '-', childMark && !s.child ? "c0" : "");
+        if (n > 0) at += static_cast<size_t>(n);
+        if (s.repeats > 1 && at + 12 < size) { const int r = std::snprintf(out + at, size - at, "x%u", s.repeats); if (r > 0) at += static_cast<size_t>(r); }
+        if (s.result && at + 12 < size) { const int r = std::snprintf(out + at, size - at, "@%u", s.ms); if (r > 0) at += static_cast<size_t>(r); }
+    }
+    if (dropped && at + 24 < size) std::snprintf(out + at, size - at, " (+%ld more)", dropped);
+}
+void FormatUpper(char* out, size_t size) {
+    const UpperTrace& t = upperTrace;
+    FormatSteps(t.step, t.steps, t.dropped, true, out, size);
+    if (!t.steps) std::snprintf(out, size, "no check of his machine while the key was down");
+}
+// "4: 0 2 3" the AltUseItem (k 0) or FireTK (k 1) child machine's states while the key was down
+void FormatChild(int k, char* out, size_t size) {
+    const UpperTrace& t = upperTrace;
+    size_t at = 0;
+    out[0] = 0;
+    for (int i = 0; i < t.childSteps[k] && at + 8 < size; ++i) {
+        const int n = std::snprintf(out + at, size - at, "%s%u", i ? " " : "", t.childPath[k][i]);
+        if (n > 0) at += static_cast<size_t>(n);
+    }
+    if (!t.childSteps[k]) std::snprintf(out, size, "none seen");
+}
+GunMark MarkGun(uint32_t player) {
+    GunMark g;
+    uint32_t ref = 0, clock = 0, fired = 0, alt = 0, vt = 0;
+    if (!Read(player + kActiveItem, &ref, 4) || ref < 0x10010) return g;
+    g.gun = ref - 0x10;
+    Read(base + kGameClockRva, &clock, 4);
+    if (Read(g.gun + kGunFiredAt, &fired, 4) && fired) g.fireAgo = static_cast<int32_t>(clock - fired);
+    if (Read(g.gun + kGunAltFiredAt, &alt, 4) && alt) g.altAgo = static_cast<int32_t>(clock - alt);
+    unsigned char blade = 0;
+    if (Read(g.gun, &vt, 4) && vt == base + kPlasmaCutterVtableRva && Read(g.gun + kCutterTarget, &blade, 1)) g.blade = blade;
+    return g;
+}
+constexpr uint32_t kUpperSmVtableRva = 0x1727030;
+int32_t UpperStateOf(uint32_t player) {
+    uint32_t stack[64], root = 0;
+    int n = 0, visited = 0;
+    if (!Read(player + kMachineRoot, &root, 4) || !root) return -1;
+    stack[n++] = root;
+    while (n && visited++ < 128) {
+        const uint32_t sm = stack[--n];
+        uint32_t vtable = 0, child = 0, sibling = 0;
+        if (!Read(sm, &vtable, 4)) continue;
+        if (vtable == base + kUpperSmVtableRva) {
+            int32_t state = -1;
+            return Read(sm + kUpperState, &state, 4) ? state : -1;
+        }
+        if (Read(sm + kMachineChild, &child, 4) && child && n < 64) stack[n++] = child;
+        if (Read(sm + kMachineSibling, &sibling, 4) && sibling && n < 64) stack[n++] = sibling;
+    }
+    return -1;
+}
 bool InstallAltTrace(FILE* log) {
     // push ecx / push esi / mov esi,[esp+0Ch] / mov eax,[esi+0CECh] / mov byte [esp+7],0
     static const unsigned char kGate[] = {0x51, 0x56, 0x8B, 0x74, 0x24, 0x0C, 0x8B, 0x86, 0xEC, 0x0C, 0x00, 0x00, 0xC6, 0x44, 0x24, 0x07, 0x00};
     const bool gate = hook_site::Install(log, "bot alt fire gate", base + kAltGateRva, kGate, sizeof(kGate), reinterpret_cast<void*>(OnAltGate), altGateHook);
+    // push esi / push edi / mov edi,[esp+0Ch] / mov eax,[edi+0CECh]
+    static const unsigned char kGate1[] = {0x56, 0x57, 0x8B, 0x7C, 0x24, 0x0C, 0x8B, 0x87, 0xEC, 0x0C, 0x00, 0x00};
+    const bool gate1 = hook_site::Install(log, "bot alt fire gate (type 1)", base + kAltGate1Rva, kGate1, sizeof(kGate1), reinterpret_cast<void*>(OnAltGate1),
+                                          altGate1Hook);
+    std::fprintf(log, "bot alt fire gate type 1 %s\n", gate1 ? "hooked" : "NOT hooked");
+    // push ebx / push ebp / push esi / mov esi,ecx / mov ecx,[esp+18h] / lea eax,[ecx-0Bh]
+    static const unsigned char kUpper[] = {0x53, 0x55, 0x56, 0x8B, 0xF1, 0x8B, 0x4C, 0x24, 0x18, 0x8D, 0x41, 0xF5};
+    upperTraceOn = hook_site::Install(log, "bot PlayerUpperBodySM::CheckTransition (trace)", base + kUpperCheckRva, kUpper, sizeof(kUpper),
+                                      reinterpret_cast<void*>(OnUpperCheck), upperCheckHook);
+    std::fprintf(log, "bot upper body trace %s (the human's alt fire and kinesis presses show his machine's checks)\n", upperTraceOn ? "on" : "NOT installed");
     bool push = false, pop = false;
     InstallContextHooks(log, push, pop);
     altTrace = gate;
@@ -7430,30 +8037,326 @@ bool InstallAltTrace(FILE* log) {
                  altTrace ? 1 : 0, gate ? 1 : 0, push ? 1 : 0, pop ? 1 : 0);
     return altTrace;
 }
+void FormatBots(char* out, size_t size) {
+    size_t used = 0;
+    out[0] = 0;
+    for (const Unit& unit : units) {
+        if (!unit.entity || used + 48 >= size) continue;
+        uint32_t flags = 0;
+        Read(unit.entity + kBehaviour, &flags, 4);
+        const int wrote = std::snprintf(out + used, size - used, "%s%u:l%d a%u p%04X k%d t%d z%d m%d r%u b%u", used ? " " : "", unit.index + 1, unit.lowerState,
+                                        (flags >> 7) & 1u, unit.lastWritten, static_cast<int>(unit.kioskVisit), static_cast<int>(unit.tkStep), unit.zgState,
+                                        static_cast<int>(unit.command.mode), unit.rawStep, unit.backStep);
+        if (wrote > 0) used += static_cast<size_t>(wrote);
+    }
+}
+// 29.11.: the presses that "did nothing" came while his previous attempt still ran
+// (behaviour bit 13 BHVFLAGS_FIRING_TK, upper state 6 with its PlayerFireTKSM child),
+// where the game ignores a new press, or right after it ended. So each attempt of his
+// machine is traced on its own: every check of PlayerFireTKSM::CheckTransition
+// (repeats merged; 14 TK_FAILED, 15 TK_SUCCESS, 16 retry), what it took (+0x104 entity,
+// +0xC0 body, +0x100 flags), where its find-body cast ended (+0xB0), the crosshair's
+// CenterPointAiming point and hit entity at the start ([0x020213AC] +0x10 / +0x20,
+// read in PerformAimingRaycast 0x00EDD320) and which bot holds what.
+struct TkAttempt {
+    bool open = false;
+    uintptr_t sm = 0;
+    DWORD openAt = 0, lastAt = 0;
+    int steps = 0;
+    LONG dropped = 0;
+    UpperStep step[32]{};
+    uint32_t entity = 0, body = 0, aimHit = 0, aimHitTkFlags = 0;
+    unsigned char flags = 0;
+    int aimHitBot = -1;   // the bot whose kinesis holds the crosshair's entity
+    float castEnd[4]{}, aim[3]{}, eye[3]{};
+    bool aimKnown = false;
+    char bots[280] = "";
+};
+TkAttempt tkAttempt;
+volatile LONG tkAttempts = 0, tkAttemptsTaken = 0, tkAttemptsFailed = 0, tkAttemptsOther = 0;
+int BotHolding(uint32_t entity) {
+    if (!entity) return -1;
+    for (const Unit& unit : units)
+        if (unit.entity && unit.tkStep != TkStep::None && unit.tkObject == entity) return static_cast<int>(unit.index) + 1;
+    return -1;
+}
+void SnapshotAim(TkAttempt& a, uint32_t leader) {
+    uint32_t cpa = 0, ref = 0;
+    if (Read(base + kCenterPointRva, &cpa, 4) && cpa && Read(cpa + kCenterPoint, a.aim, sizeof(a.aim))) a.aimKnown = true;
+    if (cpa && Read(cpa + 0x20, &ref, 4) && ref > 0x10010) a.aimHit = ref - 0x10;
+    unsigned char type = 0;
+    if (a.aimHit && Read(base + kTkTypeRva, &type, 1) && type)
+        if (const uint32_t comp = TkComponentOf(a.aimHit, type)) Read(comp + kTkFlags, &a.aimHitTkFlags, 4);
+    a.aimHitBot = BotHolding(a.aimHit);
+    Vec3 self;
+    if (bot_sense::Pos(leader, self)) { a.eye[0] = self.x; a.eye[1] = self.y + 1.6f; a.eye[2] = self.z; }
+    FormatBots(a.bots, sizeof(a.bots));
+}
+float Dist3(const float* p, const float* q) {
+    const float dx = p[0] - q[0], dy = p[1] - q[1], dz = p[2] - q[2];
+    return std::sqrt(dx * dx + dy * dy + dz * dz);
+}
+void FlushTkAttempt() {
+    TkAttempt& a = tkAttempt;
+    if (!a.open) return;
+    a.open = false;
+    InterlockedIncrement(&tkAttempts);
+    bool success = false, failed = false;
+    for (int i = 0; i < a.steps; ++i) {
+        if (a.step[i].id == 15 && a.step[i].result) success = true;
+        if (a.step[i].id == 14 && a.step[i].result) failed = true;
+    }
+    InterlockedIncrement(success ? &tkAttemptsTaken : failed ? &tkAttemptsFailed : &tkAttemptsOther);
+    if (!tkAttemptBudget.Take(a.lastAt)) return;
+    const LONG n = InterlockedCompareExchange(&tkAttempts, 0, 0);
+    char hit[112] = "nothing";
+    if (a.aimHit) {
+        uint32_t vt = 0;
+        char holder[24] = "";
+        if (a.aimHitBot > 0) std::snprintf(holder, sizeof(holder), ", HELD BY BOT %d", a.aimHitBot);
+        else if (a.aimHitTkFlags & kTkGrabbedBit) std::snprintf(holder, sizeof(holder), ", grabbed");
+        Read(a.aimHit, &vt, 4);
+        std::snprintf(hit, sizeof(hit), "%08X (vtable RVA %08X, kinesis flags %08X%s)", a.aimHit, vt ? vt - static_cast<uint32_t>(base) : 0u, a.aimHitTkFlags, holder);
+    }
+    const bool eyeKnown = a.eye[0] != 0.0f || a.eye[2] != 0.0f, castKnown = a.castEnd[0] != 0.0f || a.castEnd[2] != 0.0f;
+    gate::Event("bot kinesis attempt %ld: %s after %lu ms; took %08X (body %08X, flags %02X); find-body cast ended %.1f m from his eye; "
+                "crosshair point %.1f m out on %s; bots %s",
+                n, success ? "TK_SUCCESS" : failed ? "TK_FAILED" : "ended without success or failure", static_cast<unsigned long>(a.lastAt - a.openAt), a.entity,
+                a.body, a.flags, eyeKnown && castKnown ? Dist3(a.castEnd, a.eye) : -1.0f, a.aimKnown && eyeKnown ? Dist3(a.aim, a.eye) : -1.0f, hit, a.bots);
+    char path[480];
+    FormatSteps(a.step, a.steps, a.dropped, false, path, sizeof(path));
+    gate::Event("bot kinesis attempt %ld: machine checks %s (state:transition, 11 drop 12 launch 13 finish 14 failed 15 success 16 retry 17 hold timeout)", n,
+                a.steps ? path : "none");
+}
+void NoteHumanTk(uintptr_t sm, uint32_t transition, uint32_t result) {
+    if (!upperTraceOn || !altLeader) return;
+    uint32_t owner = 0;
+    if (!Read(sm + tk::kSmOwner, &owner, 4) || owner != altLeader) return;
+    const DWORD now = GetTickCount();
+    TkAttempt& a = tkAttempt;
+    if (a.open && (a.sm != sm || now - a.lastAt > 400)) FlushTkAttempt();
+    if (!a.open) {
+        a = TkAttempt{};
+        a.open = true;
+        a.sm = sm;
+        a.openAt = now;
+        SnapshotAim(a, owner);
+    }
+    a.lastAt = now;
+    int32_t state = -1;
+    Read(sm + kTkSmState, &state, 4);
+    const UpperStep s{static_cast<unsigned char>(state & 0xFF), static_cast<unsigned char>(transition & 0xFF), static_cast<unsigned char>(result ? 1 : 0), 1, 1,
+                      static_cast<uint16_t>(now - a.openAt > 0xFFFF ? 0xFFFF : now - a.openAt)};
+    UpperStep* last = a.steps ? &a.step[a.steps - 1] : nullptr;
+    if (last && last->state == s.state && last->id == s.id && last->result == s.result) {
+        if (last->repeats < 0xFFFF) ++last->repeats;
+    } else if (a.steps < 32) {
+        a.step[a.steps++] = s;
+    } else {
+        ++a.dropped;
+    }
+    uint32_t handle = 0, body = 0;
+    unsigned char flags = 0;
+    if (Read(sm + tk::kSmTarget, &handle, 4) && handle > 0x10010) a.entity = handle - 0x10;
+    if (Read(sm + tk::kSmBody, &body, 4) && body) a.body = body;
+    if (Read(sm + kTkSmFlags, &flags, 1)) a.flags |= flags;
+    Read(sm + 0xB0, a.castEnd, 12);
+}
+// Raw presses against the game's events. A kinesis or alt fire press that never became the
+// game's event is invisible to the press traces below, so the OS key state is polled; the key
+// of each action is learned from the presses the game did see.
+struct RawPresses {
+    DWORD downAt[256]{};
+    bool down[256]{};
+    int learned[2]{};
+    DWORD pendingAt[2]{};
+    LONG muteMark[2]{};
+};
+RawPresses raw;
+bool tkRoseThisTick = false;
+volatile LONG rawSeen[2]{}, rawLost[2]{}, rawLearnLines = 0;
+coop_input_trace::Budget rawBudget;
+const char* const kRawNames[2] = {"kinesis", "alt fire"};
+void RawLearn(int which, DWORD now) {
+    raw.pendingAt[which] = 0;
+    int best = 0;
+    DWORD bestAge = 250;
+    for (int vk = 1; vk < 256; ++vk)
+        if (raw.down[vk] && now - raw.downAt[vk] < bestAge) { bestAge = now - raw.downAt[vk]; best = vk; }
+    if (best && best != raw.learned[which] && InterlockedIncrement(&rawLearnLines) <= 20) {
+        gate::Event("input watch: %s comes from virtual key %02X (pressed %lu ms before the game's event)", kRawNames[which], best,
+                    static_cast<unsigned long>(bestAge));
+        raw.learned[which] = best;
+    }
+}
+void RawTick(uint32_t leader, bool altRose, DWORD now) {
+    if (!focusrate::InputFocused()) { std::memset(raw.down, 0, sizeof(raw.down)); raw.pendingAt[0] = raw.pendingAt[1] = 0; return; }
+    for (int vk = 1; vk < 256; ++vk) {
+        if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) continue;   // the left/right codes stand for them
+        const bool d = (GetAsyncKeyState(vk) & 0x8000) != 0;
+        if (d && !raw.down[vk]) {
+            raw.downAt[vk] = now;
+            for (int w = 0; w < 2; ++w)
+                if (vk == raw.learned[w] && !raw.pendingAt[w]) {
+                    raw.pendingAt[w] = now ? now : 1;
+                    raw.muteMark[w] = InterlockedCompareExchange(&focusrate::diStateMuted, 0, 0) + InterlockedCompareExchange(&focusrate::diDataMuted, 0, 0);
+                    InterlockedIncrement(&rawSeen[w]);
+                }
+        }
+        raw.down[vk] = d;
+    }
+    if (tkRoseThisTick) RawLearn(0, now);
+    if (altRose) RawLearn(1, now);
+    for (int w = 0; w < 2; ++w) {
+        if (!raw.pendingAt[w] || now - raw.pendingAt[w] < 250) continue;
+        const DWORD at = raw.pendingAt[w];
+        raw.pendingAt[w] = 0;
+        const LONG n = InterlockedIncrement(&rawLost[w]);
+        if (!rawBudget.Take(now)) continue;
+        uint64_t bits = 0;
+        Read(leader + kBehaviour, &bits, 8);
+        char names[200], bots[280];
+        coop_input_trace::FormatBehaviour(bits, names, sizeof(names));
+        FormatBots(bots, sizeof(bots));
+        uint32_t perm = 0, controller = 0;
+        Read(leader + kPlayerPermissions, &perm, 4);
+        Read(leader + kPlayerController, &controller, 1);
+        uint32_t depth[2]{};
+        int ctx[2];
+        for (unsigned g = 0; g < 2; ++g) ctx[g] = ContextTop(g, depth[g]);
+        const LONG muted = InterlockedCompareExchange(&focusrate::diStateMuted, 0, 0) + InterlockedCompareExchange(&focusrate::diDataMuted, 0, 0) - raw.muteMark[w];
+        gate::Event("input watch: %s press %ld LOST: key %02X went down %lu ms ago (%s now) and the game's event never came; game sees %d, panel holds %lX, "
+                    "our input mute reads %ld, behaviour %s, +0x444 %08X, controller %u, contexts %d(%u)/%d(%u), upper state %d, other event held %d, bots %s",
+                    kRawNames[w], n, raw.learned[w], static_cast<unsigned long>(now - at), raw.down[raw.learned[w]] ? "held" : "released",
+                    focusrate::GameSees() ? 1 : 0, InterlockedCompareExchange(&focusrate::panelHolds, 0, 0), muted, names, perm, controller & 0xFF, ctx[0], depth[0],
+                    ctx[1], depth[1], UpperStateOf(leader), w == 0 ? (AltHeld(leader) ? 1 : 0) : (EventOn(leader, kTkEvent, 0x10) ? 1 : 0), bots);
+    }
+}
+
+// Each kinesis press of the human ("tk" on his controller), logged 300 ms later: whether
+// transition 0xF was asked at all, its inputs at the first ask, and his machine's checks.
+void TkPressTick(uint32_t leader, DWORD now) {
+    if (tkAttempt.open && now - tkAttempt.lastAt > 400) FlushTkAttempt();
+    const bool held = upperTraceOn && EventOn(leader, kTkEvent, 0x10);
+    const bool rising = held && !tkLast;
+    tkLast = held;
+    tkRoseThisTick = rising;
+    if (tkPress.pending && now - tkPress.at >= 300) {
+        tkPress.pending = false;
+        const LONG n = InterlockedIncrement(&tkLogged);
+        const UpperTrace& t = upperTrace;
+        char names[200];
+        coop_input_trace::FormatBehaviour(tkPress.bits, names, sizeof(names));
+        gate::Event("bot kinesis press %ld (of %ld): behaviour %s; controller %u, focus %d, panel holds %lX (muted buttons %lX)", n,
+                    InterlockedCompareExchange(&tkPresses, 0, 0), names, tkPress.controller, tkPress.focused ? 1 : 0, tkPress.panels, tkPress.muteBits);
+        if (!t.tkChecked && tkPress.upper == 6 && (tkPress.behaviour & 0x2000))
+            gate::Event("bot kinesis press %ld: his previous kinesis attempt was still running (FIRING_TK, upper state 6 -> %d): the game ignores a press until it ends, "
+                        "bots %s", n, UpperStateOf(leader), tkPress.bots);
+        else if (!t.tkChecked)
+            gate::Event("bot kinesis press %ld: transition F never asked while the key was down (behaviour %08X, +0x444 %08X, upper state %d -> %d), bots %s", n,
+                        tkPress.behaviour, tkPress.perm, tkPress.upper, UpperStateOf(leader), tkPress.bots);
+        else
+            gate::Event("bot kinesis press %ld: transition F %s (asked %d times); at the first ask +0x444 bit 1 %u, aiming %u, +0x3D8 bit 4 %u, time in state %.3f, "
+                        "stasis energy %.1f needs %.1f, tk just %d, +0x3DC %08X; upper state %d -> %d, bots %s",
+                        n, t.tkResult == 1 ? "PASSED" : "refused", t.tkChecked, (t.tkPerm >> 1) & 1u, (t.tkBehaviour >> 7) & 1u, (t.tkModules >> 4) & 1u,
+                        std::isfinite(t.tkTime) ? t.tkTime : -1.0f, std::isfinite(t.tkEnergy) ? t.tkEnergy : -1.0f, std::isfinite(t.tkNeed) ? t.tkNeed : -1.0f, t.tkJust,
+                        t.tkFlags, tkPress.upper, UpperStateOf(leader), tkPress.bots);
+        char path[640], child[64];
+        FormatUpper(path, sizeof(path));
+        FormatChild(1, child, sizeof(child));
+        gate::Event("bot kinesis press %ld: upper body checks %s (FireTK child %08X, its states %s)", n, path, t.childVt[1], child);
+    }
+    if (!rising) return;
+    InterlockedIncrement(&tkPresses);
+    if (tkPress.pending || !tkBudget.Take(now)) return;
+    tkPress = AltPress{};
+    tkPress.pending = true;
+    tkPress.at = now;
+    Read(leader + kBehaviour, &tkPress.bits, 8);
+    tkPress.behaviour = static_cast<uint32_t>(tkPress.bits);
+    Read(leader + kPlayerPermissions, &tkPress.perm, 4);
+    Read(leader + kPlayerController, &tkPress.controller, 1);
+    tkPress.controller &= 0xFF;
+    tkPress.panels = InterlockedCompareExchange(&focusrate::panelHolds, 0, 0);
+    tkPress.muteBits = InterlockedCompareExchange(&focusrate::buttonMuteBits, 0, 0);
+    tkPress.focused = focusrate::InputFocused();
+    tkPress.upper = UpperStateOf(leader);
+    FormatBots(tkPress.bots, sizeof(tkPress.bots));
+}
 void AltFireTick(uint32_t leader, int32_t lowerNow, DWORD now) {
     if (!altTrace) return;
     altLeader = leader;
-    const uint16_t b = Pad15Buttons();
+    TkPressTick(leader, now);
+    const uint16_t b = AltHeld(leader) ? kAltFire : 0;
     const bool rising = (b & kAltFire) && !(altLast15 & kAltFire);
     if (!(b & kAltFire)) altGate.open = false;
     altLast15 = b;
+    if (upperTraceOn) RawTick(leader, rising, now);
     if (altPress.pending) {
         if (lowerNow >= 0 && lowerNow < 64) altPress.lowerSeen |= 1ull << lowerNow;
         if (now - altPress.at >= 300) {
             altPress.pending = false;
             const AltGate& g = altGate;
             const LONG n = InterlockedIncrement(&altLogged);
-            gate::Event("bot alt_fire %ld: gate calls %ld passes %ld (item %08X ready %d type %d wish %08X behaviour %08X just %d), lower %d seen %llX",
-                        n, g.calls, g.passes, g.item, g.ready, g.altType, g.wish, g.behaviour, g.just, altPress.lower, altPress.lowerSeen);
+            gate::Event("bot alt_fire %ld: gate calls %ld passes %ld (item %08X ready %d type %d (needs 2) wish %08X (needs 0) behaviour %08X bits 4/5/13 %d%d%d "
+                        "aim %d global %d held %d just %d), lower %d seen %llX",
+                        n, g.calls, g.passes, g.item, g.ready, g.altType, g.wish, g.behaviour, (g.bits >> 4) & 1u, (g.bits >> 5) & 1u, (g.bits >> 13) & 1u,
+                        (g.bits >> 7) & 1u, g.aimAll, g.held, g.just, altPress.lower, altPress.lowerSeen);
             gate::Event("bot alt_fire %ld: behaviour %08X, contexts %d(%u)/%d(%u), bots %s", n, altPress.behaviour, altPress.ctx[0], altPress.depth[0],
                         altPress.ctx[1], altPress.depth[1], altPress.bots);
+            gate::Event("bot alt_fire %ld: type 1 gate calls %ld passes %ld (check %d, item flags %08X, ready %d, press %d)", n, g.calls1, g.passes1, g.check1,
+                        g.itemFlags, g.ready1, g.pressMode);
+            if (upperTraceOn) {
+                const GunMark after = MarkGun(leader);
+                char blade[40] = "";
+                if (altPress.gun.blade >= 0 || after.blade >= 0) std::snprintf(blade, sizeof(blade), ", cutter blade %d -> %d", altPress.gun.blade, after.blade);
+                gate::Event("bot alt_fire %ld: clip %d, needs %d alt / %d, item owner %08X (%s, +0x3DC %08X); gun %08X shot/alt shot %d/%d ms ago at the press, "
+                            "%d/%d ms now%s; upper state %d -> %d, +0x444 %08X",
+                            n, g.clip, g.altNeed, g.need, g.owner, g.ownerIs == 0 ? "the leader" : g.ownerIs == 1 ? "A BOT" : g.ownerIs == 2 ? "SOMEONE ELSE" : "none",
+                            g.ownerFlags, after.gun, altPress.gun.fireAgo, altPress.gun.altAgo, after.fireAgo, after.altAgo, blade, altPress.upper, UpperStateOf(leader),
+                            altPress.perm);
+                char path[640], child[64];
+                FormatUpper(path, sizeof(path));
+                FormatChild(0, child, sizeof(child));
+                gate::Event("bot alt_fire %ld: upper body checks %s (AltUseItem child %08X, its states %s)", n, path, upperTrace.childVt[0], child);
+                // Which step ended it: the gate, the upper body's way into AltUseItem (C, then D), or the gun.
+                bool choice = false, altState = false;
+                for (int i = 0; i < upperTrace.steps; ++i) {
+                    const UpperStep& s = upperTrace.step[i];
+                    if (s.id == 0xC && s.result) choice = true;
+                    if (s.state == 4 || (s.id == 0xD && s.result)) altState = true;
+                }
+                const bool used = after.altAgo >= 0 && after.altAgo < static_cast<int32_t>(now - altPress.at);
+                char names[200];
+                coop_input_trace::FormatBehaviour(altPress.bits, names, sizeof(names));
+                gate::Event("bot alt_fire %ld: %s; behaviour at the press %s; controller %u, focus %d, panel holds %lX (muted buttons %lX)", n,
+                            used ? "went through (the gun's alt shot time moved after the press)"
+                            : altState ? "AltUseItem ran but the gun shows NO alt use after the press"
+                            : choice ? "the fire choice (C) passed, AltUseItem (D) never did"
+                            : g.calls1 && !g.passes1 ? "the type 1 gate refused every call"
+                            : "the upper body never left idle (C refused or never asked)",
+                            names, altPress.controller, altPress.focused ? 1 : 0, altPress.panels, altPress.muteBits);
+                if (!used) {
+                    char layers[512];
+                    AnimLayers(leader, layers, sizeof(layers));
+                    gate::Event("bot alt_fire %ld: his animation layers now (anim, flags, times): %s", n, layers);
+                }
+                altLate = AltLate{true, altPress.at, n, after.altAgo, after.blade};
+            }
         }
+    }
+    // A second look 900 ms after the press: a slow blade turn or a late alt use shows here.
+    if (altLate.pending && now - altLate.at >= 900) {
+        altLate.pending = false;
+        const GunMark late = MarkGun(leader);
+        gate::Event("bot alt_fire %ld: at 900 ms gun %08X alt shot %d ms ago (was %d at 300 ms), cutter blade %d (was %d), upper state %d", altLate.n, late.gun,
+                    late.altAgo, altLate.altAgo, late.blade, altLate.blade, UpperStateOf(leader));
     }
     if (!rising) return;
     uint32_t behaviour = 0;
     if (!Read(leader + kBehaviour, &behaviour, 4) || !(behaviour & 0x80)) return;
     InterlockedIncrement(&altPresses);
-    if (altPress.pending || altLogged >= 40) return;
+    if (altPress.pending || !altBudget.Take(now)) return;
     if (!altGate.open) altGate = AltGate{};   // a gate call this frame already belongs to this press
     altPress = AltPress{};
     altPress.pending = true;
@@ -7462,15 +8365,113 @@ void AltFireTick(uint32_t leader, int32_t lowerNow, DWORD now) {
     altPress.lower = lowerNow;
     if (lowerNow >= 0 && lowerNow < 64) altPress.lowerSeen = 1ull << lowerNow;
     for (unsigned g = 0; g < 2; ++g) altPress.ctx[g] = ContextTop(g, altPress.depth[g]);
-    size_t used = 0;
-    for (const Unit& unit : units) {
-        if (!unit.entity || used + 48 >= sizeof(altPress.bots)) continue;
-        uint32_t flags = 0;
-        Read(unit.entity + kBehaviour, &flags, 4);
-        const int wrote = std::snprintf(altPress.bots + used, sizeof(altPress.bots) - used, "%s%u:l%d a%u p%04X k%d t%d z%d m%d", used ? " " : "", unit.index + 1,
-                                        unit.lowerState, (flags >> 7) & 1u, unit.lastWritten, static_cast<int>(unit.kioskVisit), static_cast<int>(unit.tkStep),
-                                        unit.zgState, static_cast<int>(unit.command.mode));
-        if (wrote > 0) used += static_cast<size_t>(wrote);
+    altPress.gun = MarkGun(leader);
+    altPress.upper = UpperStateOf(leader);
+    Read(leader + kPlayerPermissions, &altPress.perm, 4);
+    Read(leader + kBehaviour, &altPress.bits, 8);
+    Read(leader + kPlayerController, &altPress.controller, 1);
+    altPress.controller &= 0xFF;
+    altPress.panels = InterlockedCompareExchange(&focusrate::panelHolds, 0, 0);
+    altPress.muteBits = InterlockedCompareExchange(&focusrate::buttonMuteBits, 0, 0);
+    altPress.focused = focusrate::InputFocused();
+    FormatBots(altPress.bots, sizeof(altPress.bots));
+}
+
+// --- the bot's body as drawn ([Bot] BodyWatch) ---
+// 28.11.: a bot in Survival (mp_gov) showed legs and boots only, no upper body, arms, helmet or
+// gun, while the other two looked fine. Every 2 s each bot's bone buffer (Player+0x1E0, count
+// +0x1E4: model space matrices, scale about 1.8, within 2 m of the origin, written per skin by
+// the scale pass 0x010741F0) is checked for NaN, collapsed and far bones. The first bad samples
+// per bot are logged with the body, the mesh lists, the suit, the gun, the aim data and the
+// machines; a healthy sample after a bad one is logged as well. (The human's bones 123 and up
+// are NaN in every dump; bots have none there.)
+constexpr uint32_t kBoneBuffer = 0x1E0, kBoneCount = 0x1E4, kBodyMmi = 0x140, kBodyView = 0x194, kBodyUniform = 0x1688, kEntityHidden = 0x16D;
+constexpr unsigned kBoneMax = 140;
+bool bodyWatch = true;
+bool (*poseSkippedRecently)(uint32_t buffer, DWORD ms) = nullptr;   // set by coop_uniform (its skin scale guard)
+struct BodyWatchState { uint32_t entity = 0, buffer = 0, mmi = 0, uniform = 0; DWORD bodyAt = 0; bool bad = false; LONG lines = 0; };
+BodyWatchState bodyWatchStates[kMaxBots];
+volatile LONG bodyChecks = 0, bodyBadSamples = 0, bodyBadEpisodes = 0, bodyRecoveries = 0, bodyLines = 0, bodyUnreadable = 0;
+DWORD bodyWatchAt = 0;
+struct BoneCheck { int count = -1, nan = 0, flat = 0, distant = 0, first = -1, last = -1; float scale0 = 0.0f; };
+BoneCheck CheckBones(uint32_t buffer, uint32_t count) {
+    BoneCheck c;
+    static float m[kBoneMax * 16];
+    if (!buffer || !count || count > kBoneMax || !Read(buffer, m, count * 64)) return c;
+    c.count = static_cast<int>(count);
+    for (uint32_t i = 0; i < count; ++i) {
+        const float* b = m + i * 16;
+        bool finite = true;
+        for (int k = 0; k < 16 && finite; ++k) finite = std::isfinite(b[k]) != 0;
+        bool bad = false;
+        if (!finite) {
+            ++c.nan;
+            bad = true;
+        } else {
+            const float s = std::sqrt(b[0] * b[0] + b[1] * b[1] + b[2] * b[2]), t = std::sqrt(b[12] * b[12] + b[13] * b[13] + b[14] * b[14]);
+            if (i == 0) c.scale0 = s;
+            if (s < 0.2f) { ++c.flat; bad = true; }
+            else if (t > 6.0f) { ++c.distant; bad = true; }
+        }
+        if (bad) { if (c.first < 0) c.first = static_cast<int>(i); c.last = static_cast<int>(i); }
+    }
+    return c;
+}
+void BodyWatchTick(DWORD now) {
+    if (!bodyWatch || now - bodyWatchAt < 2000) return;
+    bodyWatchAt = now;
+    for (unsigned i = 0; i < kMaxBots; ++i) {
+        const Unit& unit = units[i];
+        BodyWatchState& st = bodyWatchStates[i];
+        if (!unit.entity || unit.state != State::Active) { st = BodyWatchState{}; continue; }
+        const uint32_t e = unit.entity;
+        uint32_t buffer = 0, count = 0, mmi = 0, uniform = 0;
+        Read(e + kBoneBuffer, &buffer, 4);
+        Read(e + kBoneCount, &count, 4);
+        Read(e + kBodyMmi, &mmi, 4);
+        Read(e + kBodyUniform, &uniform, 4);
+        if (st.entity != e || st.mmi != mmi || st.buffer != buffer || st.uniform != uniform) {
+            st.entity = e; st.mmi = mmi; st.buffer = buffer; st.uniform = uniform; st.bodyAt = now;
+        }
+        InterlockedIncrement(&bodyChecks);
+        const BoneCheck c = CheckBones(buffer, count);
+        if (c.count < 0) { InterlockedIncrement(&bodyUnreadable); continue; }
+        const bool bad = c.nan || c.flat || c.distant;
+        if (bad) InterlockedIncrement(&bodyBadSamples);
+        if (bad == st.bad) continue;
+        st.bad = bad;
+        if (bad) InterlockedIncrement(&bodyBadEpisodes);
+        else InterlockedIncrement(&bodyRecoveries);
+        if (++st.lines > 6 || InterlockedIncrement(&bodyLines) > 30) continue;
+        if (!bad) {
+            gate::Event("bot %u body watch: bones healthy again (%d bones, body %lu ms old)", i + 1, c.count, static_cast<unsigned long>(now - st.bodyAt));
+            continue;
+        }
+        // the body, its mesh lists (MMI +0x5C/+0x68/+0x74, ptr and count) and flags
+        uint32_t view = 0, viewBones = 0, viewCount = 0, mmiVt = 0, flags = 0, behaviour = 0, lists[9]{}, mmiFlags = 0;
+        unsigned char hidden = 0, gunHidden = 0xFF;
+        Read(e + kBodyView, &view, 4);
+        if (view) { Read(view + 0xB8, &viewBones, 4); Read(view + 0xB0, &viewCount, 4); }
+        if (mmi) { Read(mmi, &mmiVt, 4); Read(mmi + 0x5C, lists, sizeof(lists)); Read(mmi + 0x80, &mmiFlags, 4); }
+        Read(e + kEntityHidden, &hidden, 1);
+        Read(e + kPlayerFlags, &flags, 4);
+        Read(e + kBehaviour, &behaviour, 4);
+        uint32_t gunRef = 0, gunVt = 0;
+        const uint32_t gun = Read(e + kActiveItem, &gunRef, 4) && gunRef > 0x10010 ? gunRef - 0x10 : 0;
+        if (gun) { Read(gun, &gunVt, 4); Read(gun + kEntityHidden, &gunHidden, 1); }
+        float pyr[4]{};
+        uint32_t adc = 0;
+        if (Read(e + kAimingData, &adc, 4) && adc) { Read(adc + kCamAim, pyr, 8); Read(adc + kGunAim, pyr + 2, 8); }
+        gate::Event("bot %u body watch: BAD BONES %d of %d (NaN %d, collapsed %d, far %d; first %d last %d, bone 0 scale %.2f), body %lu ms old: entity %08X "
+                    "buffer %08X mmi %08X (vt %08X, lists %08X/%u %08X/%u %08X/%u, flags %08X) uniform %08X view %08X bones %08X/%u, hidden %u, a skipped scale "
+                    "pass on this buffer %s",
+                    i + 1, c.nan + c.flat + c.distant, c.count, c.nan, c.flat, c.distant, c.first, c.last, c.scale0, static_cast<unsigned long>(now - st.bodyAt), e,
+                    buffer, mmi, mmiVt ? mmiVt - static_cast<uint32_t>(base) : 0, lists[0], lists[1], lists[3], lists[4], lists[6], lists[7], mmiFlags, uniform, view,
+                    viewBones, viewCount, hidden, !poseSkippedRecently ? "unknown (no guard)" : poseSkippedRecently(buffer, 30000) ? "IN THE LAST 30 S" : "none seen");
+        gate::Event("bot %u body watch: suit %s, gun %08X (vt %08X, hidden %u), aim cam %.3f/%.3f gun %.3f/%.3f, upper state %d, lower %d, behaviour %08X, "
+                    "+0x3DC %08X, health %.0f%%, last weapon switch %ld ms ago",
+                    i + 1, SuitName(WornSuitIndex(e)), gun, gunVt ? gunVt - static_cast<uint32_t>(base) : 0, gunHidden, pyr[0], pyr[1], pyr[2], pyr[3], UpperStateOf(e),
+                    unit.lowerState, behaviour, flags, Health01(e) * 100.0f, unit.lastWeaponSwitch ? static_cast<long>(now - unit.lastWeaponSwitch) : -1L);
     }
 }
 
@@ -7651,9 +8652,112 @@ void KioskKeepOut(const Vec3& self, uint32_t leader) {
         u->keepingOut = false;
     }
 }
+
+// --- dying in the campaign ([Bot] CampaignDeath) ---
+// What held a dead bot's respawn clock in its last tick, for the log.
+enum RespawnHold : uint8_t { kClockRuns, kClockScene, kClockGameTimeStands, kClockSceneCapUsed };
+const char* const kRespawnHoldNames[] = {"runs", "waits for the scene", "stands with the game time (pause or load)",
+                                         "runs although a scene is on (its 180 s of scenes are used up)"};
+// The local Isaac in a scripted sequence, a cinematic, a QTE or a stationary aiming part.
+bool RespawnScene() { return cutscene::SequenceRunningNow() || scenekind::localScripted || scenekind::LocalHidesPartners(); }
+// Game time; the tick count only if the sim clock cannot be read (Clock::Advance caps each step).
+uint32_t RespawnClockNow(DWORD now) {
+    const uint32_t sim = turret::SimMs();
+    if (sim) return sim;
+    InterlockedIncrement(&campaignSimFallbacks);
+    return now;
+}
+// Every tick of a dead bot, while its body lies and while it has none.
+void RespawnClockTick(DWORD now) {
+    coop_bot_death::Clock& c = u->respawnClock;
+    if (!c.running) return;
+    const uint32_t before = c.lastSim, sim = RespawnClockNow(now);
+    const bool scene = RespawnScene();
+    c.Advance(sim, scene);
+    if (sim != before || scene) u->simStillSince = 0;
+    else if (!u->simStillSince) u->simStillSince = Stamp(now);
+    const uint8_t hold = scene ? (c.SceneCapReached() ? kClockSceneCapUsed : kClockScene)
+                       : u->simStillSince && now - u->simStillSince >= 250 ? kClockGameTimeStands : kClockRuns;
+    if (hold != u->respawnHold) {
+        u->respawnHold = hold;
+        InterlockedIncrement(&campaignHoldChanges);
+        if (InterlockedIncrement(&campaignHoldLines) <= 200)
+            gate::Event("bot %u: respawn clock %s (%u of %u ms counted, scenes held it %u ms)", u->index + 1, kRespawnHoldNames[hold], c.CountedMs(), c.totalMs,
+                        c.sceneMs);
+    }
+    if (c.Done() && !u->respawnDueLogged) {
+        u->respawnDueLogged = true;
+        gate::Event("bot %u: respawn clock ran out %lu ms after its death (scenes held it %u ms); back once there is room by the leader", u->index + 1,
+                    static_cast<unsigned long>(now - u->diedAt), c.sceneMs);
+    }
+}
+// A death that counts. Versus and necro deaths keep their rule; a campaign death starts the clock.
+void NoteBotDeath(DWORD now) {
+    u->diedAt = Stamp(now);
+    Publish();   // coop::botDown: lifts and doors stop waiting for the body
+    // the hit stamp comes from the damage hook and may be a few ms newer than this tick
+    const DWORD hitAge = !u->lastHitAt ? 0xFFFFFFFFu : static_cast<LONG>(now - u->lastHitAt) > 0 ? now - u->lastHitAt : 0;
+    if (!SharedMortal() && CampaignMortal()) {
+        const int seconds = CampaignRespawnS();
+        u->respawnClock.Start(static_cast<uint32_t>(seconds) * 1000u, RespawnClockNow(now));
+        u->respawnHold = kClockRuns;
+        u->respawnDueLogged = false;
+        u->simStillSince = u->respawnSpotAt = u->noRoomSince = 0;
+        float pos[3]{};
+        if (u->entity) Read(u->entity + 0xC0, pos, 12);
+        InterlockedIncrement(&campaignBotDeaths);
+        gate::Event("bot %u: died in the campaign at (%.1f %.1f %.1f), last hit %ld ms before; back in %d s of game time without scenes (%s); "
+                    "guns, credits and nodes stay its own",
+                    u->index + 1, pos[0], pos[1], pos[2], hitAge == 0xFFFFFFFFu ? -1L : static_cast<long>(hitAge), seconds,
+                    CampaignRespawnFromMenu() ? "debug menu" : "INI");
+    } else {
+        InterlockedIncrement(&versusBotDeaths);
+        gate::Event("bot %u: died %s; back in %lu ms", u->index + 1, MortalWhy(), static_cast<unsigned long>(versusRespawnMs));
+        if (VersusMortal()) versus::CreditBotKill(u->index, u->lastHitRef, u->lastHitFlags, hitAge);
+    }
+    u->lastHitRef = 0;
+    u->lastHitAt = 0;
+}
+// Where a bot dead in the campaign comes back: free nav mesh floor by the leader that he can see
+// (CatchUpSpot, as for his call), else a spot of his trail at least 1.5 m from him, and after
+// 20 s without either the spot right behind him, never his own spot. False: no room yet.
+bool CampaignRespawnSpot(const Vec3& leaderPos, DWORD now, Vec3& out, const char*& how) {
+    const LONG offMeshBefore = InterlockedCompareExchange(&catchUpsOffMesh, 0, 0);
+    const Vec3 floorSpot = CatchUpSpot(leaderPos);
+    if (InterlockedCompareExchange(&catchUpsOffMesh, 0, 0) == offMeshBefore && coop_bot::Distance(floorSpot, leaderPos) >= 0.8f) {
+        InterlockedIncrement(&campaignSpotsFloor);
+        out = floorSpot;
+        how = "free floor by the leader";
+        return true;
+    }
+    const Vec3 trailSpot = SpotNearLeader(leaderPos);
+    if (coop_bot::Distance(trailSpot, leaderPos) >= 1.5f) {
+        InterlockedIncrement(&campaignSpotsTrail);
+        out = trailSpot;
+        how = "a spot the leader stood on";
+        return true;
+    }
+    if (!u->noRoomSince) u->noRoomSince = Stamp(now);
+    if (now - u->noRoomSince >= 20000) {
+        const Vec3 behind = SpotAtLeader(leaderPos);
+        if (coop_bot::Distance(behind, leaderPos) >= 0.45f) {
+            InterlockedIncrement(&campaignSpotsBehind);
+            out = behind;
+            how = "right behind the leader (no free floor for 20 s)";
+            return true;
+        }
+    }
+    InterlockedIncrement(&campaignNoRoom);
+    if (InterlockedIncrement(&campaignNoRoomLines) <= 20)
+        gate::Event("bot %u: no free floor by the leader at (%.1f %.1f %.1f) for its respawn yet; tried again in 0.5 s", u->index + 1, leaderPos.x, leaderPos.y,
+                    leaderPos.z);
+    return false;
+}
+
 // Game thread, every frame (from coop::Poll).
 // One bot's frame: spawn it when its turn comes, else senses, brain, pad.
 void TickUnit(uint32_t leader, const Vec3& leaderPos, DWORD now, bool callPressed) {
+    RespawnClockTick(now);
     if (callPressed && u->entity && !cutscene::SequenceRunningNow()) {
         const Vec3 spot = SpotAtLeader(leaderPos);
         if (MoveEntity(u->entity, spot)) {
@@ -7693,39 +8797,58 @@ void TickUnit(uint32_t leader, const Vec3& leaderPos, DWORD now, bool callPresse
         }
         if (!u->settledSince) u->settledSince = now;
         if (now - u->settledSince < spawnDelayMs || cutscene::SequenceRunningNow()) return;
+        // Dead in the campaign: back once its clock ran out, outside scenes, on free floor by the leader.
+        Vec3 respawnAt{};
+        const char* respawnHow = nullptr;
+        const bool campaignRespawn = u->respawnClock.running;
+        if (campaignRespawn) {
+            if (!u->respawnClock.Done() || RespawnScene() || leaderBusy) return;
+            if (u->respawnSpotAt && now - u->respawnSpotAt < 500) return;
+            u->respawnSpotAt = Stamp(now);
+            if (!CampaignRespawnSpot(leaderPos, now, respawnAt, respawnHow)) return;
+        }
         u->state = State::Waiting;
-        Spawn(leader, leaderPos, now);
+        Spawn(leader, leaderPos, now, campaignRespawn ? &respawnAt : nullptr);
         if (!u->entity) { u->settledSince = now; return; }   // try again after the delay
-        if (u->diedAt) {
+        if (campaignRespawn) {
+            InterlockedIncrement(&campaignBotRespawns);
+            gate::Event("bot %u: back after its death in the campaign, %lu ms after it (%u ms game time counted, scenes held it %u ms), at (%.1f %.1f %.1f): %s",
+                        u->index + 1, static_cast<unsigned long>(now - u->diedAt), u->respawnClock.CountedMs(), u->respawnClock.sceneMs, respawnAt.x, respawnAt.y,
+                        respawnAt.z, respawnHow ? respawnHow : "?");
+            HoldInLift(respawnAt, now, "back after its death", false);
+        } else if (u->diedAt) {
             InterlockedIncrement(&versusBotRespawns);
             gate::Event("bot %u: back %lu ms after its death (%s)", u->index + 1, static_cast<unsigned long>(now - u->diedAt), MortalWhy());
-            u->diedAt = 0;
         }
+        u->diedAt = 0;
+        u->respawnClock.Stop();
+        u->noRoomSince = 0;
         return;
     }
     // Dead after all (something that kills outright): a new body in a moment. In
-    // Versus the body lies until shortly before the new one comes.
+    // Versus the body lies until shortly before the new one comes; in the campaign
+    // it lies 3 s of game time, and a scene takes it away at once.
     // Before the slot check: a death may take the body out of its slot first.
     if (u->died && Alive(u->entity)) {
-        if (MortalNow()) {
-            if (!u->diedAt) {
-                u->diedAt = Stamp(now);
-                InterlockedIncrement(&versusBotDeaths);
-                gate::Event("bot %u: died %s; back in %lu ms", u->index + 1, MortalWhy(), static_cast<unsigned long>(versusRespawnMs));
-                // the hit stamp comes from the damage hook and may be a few ms newer than this tick
-                const DWORD hitAge = !u->lastHitAt ? 0xFFFFFFFFu : static_cast<LONG>(now - u->lastHitAt) > 0 ? now - u->lastHitAt : 0;
-                if (VersusMortal()) versus::CreditBotKill(u->index, u->lastHitRef, u->lastHitFlags, hitAge);
-                u->lastHitRef = 0;
-                u->lastHitAt = 0;
+        if (MortalNow() || u->respawnClock.running) {
+            if (!u->diedAt) NoteBotDeath(now);
+            if (u->respawnClock.running) {
+                const bool scene = RespawnScene();
+                if (!u->respawnClock.BodyMayGo() && !scene) return;
+                InterlockedIncrement(scene ? &campaignSceneTakes : &campaignBodiesTaken);
+            } else {
+                const DWORD lie = versusRespawnMs > spawnDelayMs ? versusRespawnMs - spawnDelayMs : 0;
+                if (now - u->diedAt < lie) return;
             }
-            const DWORD lie = versusRespawnMs > spawnDelayMs ? versusRespawnMs - spawnDelayMs : 0;
-            if (now - u->diedAt < lie) return;
         }
         u->died = false;
         InterlockedIncrement(&botDeaths);
-        Despawn(u->diedAt ? "it died as a mortal bot; the new one follows" : "it died; a new one follows");
+        Despawn(u->respawnClock.running ? "it died in the campaign; back when its respawn clock ran out"
+                : u->diedAt ? "it died as a mortal bot; the new one follows" : "it died; a new one follows");
         return;
     }
+    // A mortal death that took the body out of its slot before this tick saw it.
+    if (u->died && !u->diedAt && MortalNow()) NoteBotDeath(now);
     // Still the bot's body: the Player class, and still its id in the PlayerManager.
     if (!Alive(u->entity) || !InSlot(u->entity, u->slotId)) { Let("it is no longer the registered Player in its slot"); return; }
     // Fail-safe: a body at zero health whose death state never spoke (no death guard
@@ -7799,6 +8922,20 @@ void TickUnit(uint32_t leader, const Vec3& leaderPos, DWORD now, bool callPresse
     if (!u->entity) return;
     if (!u->cal.done) { Calibrate(self, now); if (!u->cal.done) return; u->state = State::Active; }
     if (SceneTick(self, leaderPos, now)) { StopAntic("scene"); u->pad = Pad{}; u->padLive = true; u->steer.Reset(); return; }
+    {
+        coop_bot::Vec3 walkTo;
+        if (emoteWalk && emoteWalk(u->index, walkTo)) {
+            StopAntic("emote formation");
+            u->command = coop_bot::Command{};
+            u->command.move = true;
+            u->command.moveTo = walkTo;
+            const float dx = walkTo.x - self.x, dz = walkTo.z - self.z;
+            u->command.run = dx * dx + dz * dz > 9.0f;
+            Act(self, leaderPos, now);
+            return;
+        }
+    }
+    if (downed::BotTick(u->index, u->entity, self, now, u->command)) { StopAntic("downed or reviving"); Act(self, leaderPos, now); return; }
     coop_bot::Perception p;
     Sense(leader, self, leaderPos, now, p);
     if (leader && UsablesTick(leader, self, leaderPos, now)) { StopAntic("usable"); u->face = FaceUnit{}; TrackNodes(); TrackCredits(); Status(self, leaderPos, now, p); return; }
@@ -8119,6 +9256,14 @@ void TickInner() {
             if (u->entity) Let(inLevel ? "the level is changing" : "the level is gone");
             u->settledSince = 0;
             u->diedAt = 0;
+            // No respawn clock outlives the level: a bot dead at a load or restart comes back with the level.
+            if (u->respawnClock.running) {
+                InterlockedIncrement(&campaignClocksDropped);
+                gate::Event("bot %u: its respawn clock (%u of %u ms counted) ends with the level; it spawns with the others", i + 1, u->respawnClock.CountedMs(),
+                            u->respawnClock.totalMs);
+                u->respawnClock.Stop();
+            }
+            u->noRoomSince = 0;
             // A new level, a new try for a bot that left for good.
             if (u->failedForGood) {
                 u->failedForGood = false;
@@ -8218,6 +9363,7 @@ void TickInner() {
         UsablesScan(leader, leaderPos, now);
         if (storeReady) ShareCredits(leader);
     }
+    BodyWatchTick(now);
     StepLootWalk(now, leaderPos);
     // Moving: more than 1.5 m in the last two seconds, from a sample every quarter second.
     if (now - leaderHistoryAt[(leaderHistoryNext + 7) % 8] >= 250) {
@@ -8977,6 +10123,7 @@ void Install(FILE* log, const std::string& ini) {
         const bool deathSm = hook_site::Install(log, "bot PlayerDeathSM::HandleStateMessage", base + 0x4A12D0, kDeathSm, sizeof(kDeathSm),
                                                 reinterpret_cast<void*>(OnDeathSm), deathSmHook);
         if (!deathSm) std::fprintf(log, "bot: without the death state guard the bot relies on its damage floor alone\n");
+        deathGuardReady = deathSm;
         grabEscape = GetPrivateProfileIntA("Bot", "NecroGrabEscape", 1, ini.c_str()) != 0;
         if (grabEscape) {
             // push ebp / mov ebp,esp / and esp,-16 / sub esp,54h / push ebx / push esi / mov esi,ecx / cmp dword [esi+74h],0 / push edi
@@ -9073,6 +10220,12 @@ void Install(FILE* log, const std::string& ini) {
                      ownSuits ? 1 : 0);
         InstallProgression(log, ini);
         InstallKiosk(log);
+        {
+            bool push = false, pop = false;
+            const bool hooked = InstallContextHooks(log, push, pop);
+            std::fprintf(log, "bot shared_input_contexts=%d (push=%d pop=%d: a bot's machines never push or pop the keyboard and mouse context stack)\n", hooked ? 1 : 0,
+                         push ? 1 : 0, pop ? 1 : 0);
+        }
         InstallTubeGuard(log);
         if (!useGuard) InstallUseGuard(log);   // the panel lock may have put it in first
         faceOpen = GetPrivateProfileIntA("Bot", "FaceOpenSpace", 1, ini.c_str()) != 0;
@@ -9080,6 +10233,8 @@ void Install(FILE* log, const std::string& ini) {
                      faceOpen ? 1 : 0, bot_sense::losReady ? 1 : 0, bot_nav::ready ? 1 : 0);
         if (GetPrivateProfileIntA("Bot", "AltFireTrace", 0, ini.c_str()) != 0) InstallAltTrace(log);
         else std::fprintf(log, "bot alt_fire_trace=0\n");
+        bodyWatch = GetPrivateProfileIntA("Bot", "BodyWatch", 1, ini.c_str()) != 0;
+        std::fprintf(log, "bot body_watch=%d (every 2 s each bot's bone matrices are checked for NaN, collapsed and far bones; the first bad samples are logged)\n", bodyWatch ? 1 : 0);
         storeRooms = kioskReady && GetPrivateProfileIntA("Bot", "StoreRooms", 0, ini.c_str()) != 0;
         std::fprintf(log, "bot store_rooms=%d (a store or bench within %.0f m of the leader makes a store room: the bots take their turns while he is there, "
                           "and whoever has not had one when he leaves it buys, upgrades and changes its suit at once)\n",
@@ -9133,6 +10288,8 @@ void Install(FILE* log, const std::string& ini) {
                          airWanted ? 1 : 0, refillOk ? 1 : 0);
         }
         kinesisWanted = GetPrivateProfileIntA("Bot", "Kinesis", 0, ini.c_str()) != 0;
+        tkGrabFinishMs = static_cast<DWORD>(GetPrivateProfileIntA("Bot", "HumanGrabFinishMs", 900, ini.c_str()));
+        if (tkGrabFinishMs && (tkGrabFinishMs < 300 || tkGrabFinishMs > 10000)) tkGrabFinishMs = 900;
         sceneHide = GetPrivateProfileIntA("Bot", "HideInScenes", 0, ini.c_str()) != 0;
         hideKind[1] = GetPrivateProfileIntA("Bot", "HideInCinematics", 1, ini.c_str()) != 0;
         hideKind[2] = GetPrivateProfileIntA("Bot", "HideInScriptedEvents", 0, ini.c_str()) != 0;
@@ -9157,6 +10314,14 @@ void Install(FILE* log, const std::string& ini) {
         versusRespawnMs = static_cast<DWORD>(respawnMs < 1000 ? 1000 : respawnMs > 60000 ? 60000 : respawnMs);
         std::fprintf(log, "bot survival_distance_teleport=%d (0: on the MP maps and arenas only a stuck bot is put by the leader) versus_deaths=%d respawn_ms=%lu\n",
                      survivalDistanceTeleport ? 1 : 0, versusDeaths ? 1 : 0, static_cast<unsigned long>(versusRespawnMs));
+        campaignDeathIni = GetPrivateProfileIntA("Bot", "CampaignDeath", 0, ini.c_str()) != 0;
+        const int campaignRespawnRead = GetPrivateProfileIntA("Bot", "CampaignRespawnSeconds", coop_bot_death::kRespawnDefaultS, ini.c_str());
+        campaignRespawnIni = coop_bot_death::ClampRespawnS(campaignRespawnRead);
+        std::fprintf(log, "bot campaign_death=%d respawn_seconds=%d%s death_guard=%d (story only, solo or host, never without the death guard: its body lies %u ms "
+                          "of game time, it comes back after the respawn time without pauses and scenes, by the leader; the debug menu's HOST tab wins once used)\n",
+                     campaignDeathIni ? 1 : 0, campaignRespawnIni, campaignRespawnRead != campaignRespawnIni ? " (clamped)" : "", deathGuardReady ? 1 : 0,
+                     coop_bot_death::kLieMs);
+        if (campaignDeathIni && !deathGuardReady) std::fprintf(log, "bot campaign_death REFUSED: the death state guard is not in, so bots keep their floor\n");
         moveGhostsOut = GetPrivateProfileIntA("Bot", "MoveGhostsOut", 1, ini.c_str()) != 0;
         leaderless = GetPrivateProfileIntA("Bot", "Leaderless", 1, ini.c_str()) != 0;
         std::fprintf(log, "bot move_ghosts_out=%d (a partner's ghost in a bot's Player slot is registered again from slot 4 up) leaderless=%d (the bots go on "
@@ -9220,6 +10385,36 @@ void WriteDiagnostics(FILE* log) {
         }
     }
     {
+        static LONG lastCampaign = -1;
+        const LONG campaign = campaignBotDeaths * 7 + campaignBotRespawns * 11 + campaignBodiesTaken * 13 + campaignSceneTakes * 17 + campaignHoldChanges * 19 +
+                              campaignSpotsFloor * 23 + campaignSpotsTrail * 29 + campaignSpotsBehind * 31 + campaignNoRoom * 37 + campaignSimFallbacks +
+                              campaignClocksDropped * 41 + campaignMenuChanges * 43 + (CampaignDeathOn() ? 1000003 : 0) + CampaignRespawnS() * 47;
+        if (campaign != lastCampaign) {
+            lastCampaign = campaign;
+            std::fprintf(log, "bot campaign deaths: on=%d (%s) respawn_s=%d (%s) guard=%d deaths=%ld respawns=%ld bodies_taken=%ld by_scene=%ld clock_changes=%ld "
+                              "spots floor=%ld trail=%ld behind=%ld no_room=%ld clocks_dropped_by_level=%ld sim_fallbacks=%ld menu_changes=%ld",
+                         CampaignDeathOn() ? 1 : 0, CampaignDeathFromMenu() ? "menu" : "ini", CampaignRespawnS(), CampaignRespawnFromMenu() ? "menu" : "ini",
+                         deathGuardReady ? 1 : 0, campaignBotDeaths, campaignBotRespawns, campaignBodiesTaken, campaignSceneTakes, campaignHoldChanges,
+                         campaignSpotsFloor, campaignSpotsTrail, campaignSpotsBehind, campaignNoRoom, campaignClocksDropped, campaignSimFallbacks,
+                         campaignMenuChanges);
+            for (unsigned i = 0; i < wantedBots; ++i) {
+                const coop_bot_death::Clock& c = units[i].respawnClock;
+                if (c.running)
+                    std::fprintf(log, " | bot %u dead: %u of %u ms counted, scenes %u ms, %s", i + 1, c.CountedMs(), c.totalMs, c.sceneMs,
+                                 kRespawnHoldNames[units[i].respawnHold < 4 ? units[i].respawnHold : 0]);
+            }
+            std::fprintf(log, "\n");
+        }
+    }
+    {
+        static LONG lastSummons = -1;
+        const LONG summons = summonEpoch * 1000 + summonsAnswered * 10 + summonsDropped + summonsNoRoom * 7;
+        if (summons != lastSummons) {
+            lastSummons = summons;
+            std::fprintf(log, "bot calls by the leader=%ld answered=%ld dropped=%ld no_room_tries=%ld\n", summonEpoch, summonsAnswered, summonsDropped, summonsNoRoom);
+        }
+    }
+    {
         static LONG lastSeats = -1;
         const LONG seats = ghostsMovedOut + ghostMoveRefused + ghostMoveFaults + leaderlessEpisodes + seatsGiven + slotBusy;
         if (seats != lastSeats) {
@@ -9249,12 +10444,27 @@ void WriteDiagnostics(FILE* log) {
                          moveOwnCalls, moveEnableBot[1], moveEnableBot[0]);
         }
     }
+    if (bodyWatch) {
+        static LONG lastBody = -1;
+        const LONG b = bodyBadEpisodes + bodyRecoveries + bodyUnreadable + bodyChecks / 64;
+        if (b != lastBody) {
+            lastBody = b;
+            std::fprintf(log, "bot body_watch checks=%ld bad_samples=%ld bad_episodes=%ld recoveries=%ld unreadable=%ld\n", bodyChecks, bodyBadSamples, bodyBadEpisodes,
+                         bodyRecoveries, bodyUnreadable);
+        }
+    }
     if (altTrace) {
         static LONG lastAlt = -1;
-        const LONG a = altPresses + altLogged + altGatePasses + contextByBot;
+        const LONG a = altPresses + altLogged + altGatePasses + contextByBot + tkPresses * 3 + tkAttempts * 7;
         if (a != lastAlt) {
             lastAlt = a;
-            std::fprintf(log, "bot alt_fire presses=%ld logged=%ld gate_passes=%ld context_by_bot=%ld\n", altPresses, altLogged, altGatePasses, contextByBot);
+            std::fprintf(log, "bot alt_fire presses=%ld logged=%ld gate_passes=%ld context_by_bot=%ld kinesis_presses=%ld logged=%ld upper_checks=%ld\n", altPresses,
+                         altLogged, altGatePasses, contextByBot, tkPresses, tkLogged, upperChecks);
+            std::fprintf(log, "bot kinesis_attempts=%ld success=%ld failed=%ld other=%ld (budget skipped: presses %u, attempts %u, alt %u) | stuck grabs let through=%ld after %lu ms\n",
+                         tkAttempts, tkAttemptsTaken, tkAttemptsFailed, tkAttemptsOther, tkBudget.skipped, tkAttemptBudget.skipped, altBudget.skipped, tkGrabsFinished,
+                         static_cast<unsigned long>(tkGrabFinishMs));
+            std::fprintf(log, "input watch: kinesis key %02X raw presses=%ld lost=%ld | alt fire key %02X raw presses=%ld lost=%ld\n", raw.learned[0], rawSeen[0],
+                         rawLost[0], raw.learned[1], rawSeen[1], rawLost[1]);
         }
     }
     {
@@ -9561,6 +10771,18 @@ void WriteDiagnostics(FILE* log) {
             lastKeys = k;
             std::fprintf(log, "bot keyboard keys_kept=%ld of them for a bot without a body=%ld | taken by a controller other than Isaac's=%ld\n", keysKept, keysKeptBodiless,
                          keysTakenByOther);
+        }
+        static LONG lastHuman = -1;
+        const LONG h = humanKeySets + bot_wheel::humanPcAsks[0] + bot_wheel::humanPcAsks[1] + contextByBot * 3 + contextBotPopsUnmatched * 5 + contextHeldFull * 7;
+        if (h != lastHuman) {
+            lastHuman = h;
+            int heldNow = 0;
+            for (const HeldContext& held : heldContexts) heldNow += held.machine ? 1 : 0;
+            std::fprintf(log, "bot keyboard human_key_sets=%ld while_bots_busy=%ld | pc keys %08X asked=%ld yes=%ld (bots busy %ld), %08X asked=%ld yes=%ld (bots busy %ld)"
+                              " | bot contexts held_back=%ld unmatched_pops=%ld table_full=%ld entries=%d of %d\n",
+                         humanKeySets, humanKeySetsBotsBusy, bot_wheel::kPcKeys[0], bot_wheel::humanPcAsks[0], bot_wheel::humanPcYes[0], bot_wheel::humanPcYesBusy[0],
+                         bot_wheel::kPcKeys[1], bot_wheel::humanPcAsks[1], bot_wheel::humanPcYes[1], bot_wheel::humanPcYesBusy[1], contextByBot, contextBotPopsUnmatched,
+                         contextHeldFull, heldNow, kHeldContexts);
         }
     }
     static LONG last = -1;

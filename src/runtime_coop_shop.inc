@@ -67,6 +67,8 @@ char status[96] = "";
 uint8_t statusKind = coop_shop::kStatusInfo;
 DWORD statusAt = 0;
 coop_shop::Edge toggleEdge, escapeEdge;
+panelinput::PadOpen padOpen;   // [Shop] PadKey
+bool summonByTap = true;       // [Shop] DoubleTapCallsBots
 panelinput::Reader input;
 coop_shop::Swallow swallow;
 uint32_t guardDown[coop_shop::kGuards]{};
@@ -256,10 +258,48 @@ void BotShopping(DWORD now, bool survivalMap) {
 }
 
 // --- what is on offer ---
+// The game's icon for an item ([Shop] Icons, generated_shop_icons.h), -1 when it has none.
+int IconFor(Kind kind, int ref) {
+    static const char* const kGunIcons[coop_shop::kGunCount] = {"inv_pcutter", "inv_pulse", "inv_linegun", "inv_javelin", "inv_yoyo", "inv_detonator",
+                                                                "inv_flame", "inv_seekrifle", "inv_forcegun", "inv_cbeam", "inv_fingergun"};
+    static const char* const kAmmoIcons[coop_shop::kGunCount] = {"inv_plammo", "inv_puammo", "inv_lgammo", "inv_javelinammo", "inv_ripammo", "inv_detammo",
+                                                                 "inv_flammo", "inv_seekammo", "inv_forceammo", "inv_cbammo", nullptr};
+    const char* name = nullptr;
+    switch (kind) {
+    case Kind::Gun: name = ref >= 0 && ref < coop_shop::kGunCount ? kGunIcons[ref] : nullptr; break;
+    case Kind::Ammo: name = ref >= 0 && ref < coop_shop::kGunCount ? kAmmoIcons[ref] : nullptr; break;
+    case Kind::MedSmall: name = "inv_med01"; break;
+    case Kind::MedMedium: name = "inv_med02"; break;
+    case Kind::MedLarge: name = "inv_med03"; break;
+    case Kind::StasisPack: name = "inv_stasis_pack"; break;
+    case Kind::UpgradeGun: case Kind::UpgradeRig: case Kind::UpgradeStasis: name = "inv_node"; break;
+    case Kind::Suit: {
+        struct S { const char* suit; const char* icon; };
+        static const S kSuitIcons[] = {
+            {"Engineering Suit", "inv_engsuit"}, {"Security Suit", "inv_secsuit"}, {"Vintage Suit", "inv_antsuit"}, {"Advanced Suit", "inv_advsuit"},
+            {"Hacker Suit", "inv_hackersuit"}, {"Elite Engineering Suit", "inv_eng_eli_suit"}, {"Elite Security Suit", "inv_sec_eli_suit"},
+            {"Elite Vintage Suit", "inv_ant_eli_suit"}, {"Elite Advanced Suit", "inv_adv_eli_suit"}, {"Soldier Suit", "inv_sec_army_suit"},
+            {"Arctic Security Suit", "inv_sec_desert_suit"},
+            // the DLC suits have no picture of their own in the game (its store turns their model): their base suit's
+            {"Bloody Vintage Suit", "inv_antsuit"}, {"Heavy Duty Vintage Suit", "inv_antsuit"}, {"Forged Engineering Suit", "inv_engsuit"},
+            {"Hazard Suit", "inv_engsuit"}, {"EarthGov Security Suit", "inv_secsuit"}, {"Riot Security Suit", "inv_secsuit"}, {"Patrol Suit", "inv_secsuit"},
+            {"Agility Advanced Suit", "inv_advsuit"},
+        };
+        const char* suit = bot::SuitName(ref);
+        name = "inv_icon_uniform";
+        for (const S& e : kSuitIcons)
+            if (std::strcmp(suit, e.suit) == 0) { name = e.icon; break; }
+        break;
+    }
+    default: break;
+    }
+    return name ? ds2icons::Find(name) : -1;
+}
 Item* Add(Kind kind, int ref, const char* label, uint32_t price) {
     if (itemCount >= kMaxItems) return nullptr;
     Item& it = items[itemCount++];
     coop_shop::SetItem(it, kind, ref, label, price);
+    it.icon = static_cast<int8_t>(IconFor(kind, ref));
     return &it;
 }
 // The kinds of gun a Player carries, as catalogue indices, each once.
@@ -1060,8 +1100,14 @@ void PublishView(uint32_t player, bool mpMap, DWORD now) {
         std::snprintf(v.status, sizeof(v.status), "%s", status);
         v.statusKind = statusKind;
     }
-    char keyName[16];
-    std::snprintf(v.hint, sizeof(v.hint), "A/D TAB   W/S SELECT   SPACE OR CLICK BUY   %s%s CLOSE", coop_shop::KeyName(key, keyName), escapeCloses ? "/ESC" : "");
+    char keyName[24];
+    v.padStyle = panelinput::HintStyle();
+    if (v.padStyle)
+        std::snprintf(v.hint, sizeof(v.hint), "%c%c TAB   %c SELECT   %c BUY   %c CLOSE", coop_shop::kGlyphLb, coop_shop::kGlyphRb, coop_shop::kGlyphDpad, coop_shop::kGlyphA,
+                      coop_shop::kGlyphB);
+    else
+        std::snprintf(v.hint, sizeof(v.hint), COOP_KEYCAP("A") COOP_KEYCAP("D") "TAB   " COOP_KEYCAP("W") COOP_KEYCAP("S") "SELECT   " COOP_KEYCAP("SPACE") "BUY   %s%sCLOSE",
+                      coop_shop::KeyCap(key, keyName), escapeCloses ? COOP_KEYCAP("ESC") : "");
     if (published && std::memcmp(&v, &lastView, sizeof(v)) == 0) return;
     lastView = v;
     published = true;
@@ -1103,7 +1149,23 @@ void TickInner() {
     focusrate::panelKey[key & 0xFF] = mpMap || campaignAllowed;
     const bool focused = necro::GameWindowFocused();
     auto down = [&](int vk) { return focused && vk && (GetAsyncKeyState(vk) & 0x8000) != 0; };
-    const bool toggle = toggleEdge.Pressed(down(key));
+    // a held open button is kept from the game only where the terminal can open
+    panelinput::UpdateL3(focused);
+    bool padToggle = false;
+    if (panelinput::l3Scheme) {
+        // L3 is the mod's own button then: the game never sees it (its taps are not passed on)
+        focusrate::SetPadClaim(coop_camtools::kL3, 0);
+        padToggle = panelinput::TakeL3(coop_pad_gesture::Event::Tap) && (mpMap || campaignAllowed);
+    } else {
+        focusrate::SetPadClaim(padOpen.holdMs && (mpMap || campaignAllowed) ? padOpen.bind.buttons : 0, padOpen.holdMs);
+        padToggle = padOpen.Pressed(focused) && (mpMap || campaignAllowed);
+    }
+    const bool keyToggle = toggleEdge.Pressed(down(key));
+    if (keyToggle) panelinput::UsedKeys();
+    // Two short presses of the pad button: every bot comes to him ([Shop] DoubleTapCallsBots).
+    // The keyboard keeps its own keys for that.
+    if (summonByTap && (panelinput::l3Scheme ? panelinput::TakeL3(coop_pad_gesture::Event::DoubleTap) : padOpen.doubleTap)) bot::Summon();
+    const bool toggle = keyToggle || padToggle;
     const bool escape = escapeEdge.Pressed(escapeCloses && down(VK_ESCAPE));
 
     if (toggle && noTerminal) {
@@ -1127,6 +1189,7 @@ void TickInner() {
             // closed: the overlay never showed it
         } else {
             const panelinput::Frame f = input.Read(now, focused);
+            if (f.close) { Close("B on the pad", gate, false); PollPending(now); return; }
             if (f.left) { coop_shop::StepTab(cursor, -1); dirty = true; }
             if (f.right) { coop_shop::StepTab(cursor, 1); dirty = true; }
             if (f.tab >= 0 && f.tab < coop_shop::kTabs && f.tab != cursor.tab) { cursor.tab = f.tab; dirty = true; }
@@ -1197,6 +1260,27 @@ bool Install(FILE* log, const std::string& ini) {
     campaignAllowed = GetPrivateProfileIntA("Shop", "Campaign", 0, ini.c_str()) != 0;
     duringWaves = GetPrivateProfileIntA("Shop", "DuringWaves", 0, ini.c_str()) != 0;
     escapeCloses = GetPrivateProfileIntA("Shop", "EscapeCloses", 1, ini.c_str()) != 0;
+    summonByTap = GetPrivateProfileIntA("Shop", "DoubleTapCallsBots", 1, ini.c_str()) != 0;
+    {
+        char scheme[16]{};
+        GetPrivateProfileStringA("Shop", "PadScheme", "l3", scheme, sizeof(scheme), ini.c_str());
+        panelinput::l3Scheme = _stricmp(scheme, "l3") == 0;
+        std::fprintf(log, "shop pad scheme %s\n", panelinput::l3Scheme
+                     ? "l3: L3 tap opens the terminal, a double tap within 490 ms calls the bots, a 500 ms hold opens the debug menu; L3+R3 stays the free camera; the game never sees L3"
+                     : "classic: [Shop] PadKey and [Debug] PadKey");
+    }
+    {
+        char text[48]{};
+        GetPrivateProfileStringA("Shop", "PadKey", "Back", text, sizeof(text), ini.c_str());
+        if (!coop_camtools::ParseBind(text, padOpen.bind)) { padOpen.bind = coop_camtools::PadBind{}; std::fprintf(log, "shop PadKey '%s' unknown: no pad key\n", text); }
+        const int hold = GetPrivateProfileIntA("Shop", "PadHoldMs", 500, ini.c_str());
+        padOpen.holdMs = static_cast<DWORD>(hold < 0 ? 0 : hold > 3000 ? 3000 : hold);
+        char glyphs[24]{};
+        GetPrivateProfileStringA("Shop", "PadGlyphs", "auto", glyphs, sizeof(glyphs), ini.c_str());
+        panelinput::glyphSetting = _stricmp(glyphs, "xbox") == 0 ? 1 : _stricmp(glyphs, "playstation") == 0 || _stricmp(glyphs, "ps") == 0 ? 2 : 0;
+        std::fprintf(log, "shop pad key '%s' (%s), glyphs %s\n", text, padOpen.holdMs ? "held" : "pressed",
+                     panelinput::glyphSetting == 1 ? "xbox" : panelinput::glyphSetting == 2 ? "playstation" : "auto (a Sony pad among the HID devices: playstation)");
+    }
     notices = GetPrivateProfileIntA("Shop", "Notices", 1, ini.c_str()) != 0;
     requestStreams = GetPrivateProfileIntA("Shop", "RequestGunStreams", 1, ini.c_str()) != 0;
     intoInventory = GetPrivateProfileIntA("Shop", "Inventory", 1, ini.c_str()) != 0;

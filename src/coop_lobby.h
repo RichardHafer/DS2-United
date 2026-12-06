@@ -8,14 +8,17 @@
 // [Coop] Port + kLobbyPortOffset, next to the game's TNL port and the data channel.
 #include <cstdint>
 #include <cstring>
+#include "coop_versus_readiness.h"
 
 namespace coop_lobby {
 
 constexpr uint32_t kMagic = 0x59424F4C;   // 'LOBY'
 // 4: the launch carries the host's difficulty (a byte after the version 3 layout).
 // 5: the launch and the campaign packet carry the host's randomizer seed (0 = keep your own).
-constexpr uint8_t kVersion = 5;
-constexpr int kVersion3Bytes = 120, kVersion4Bytes = 121;
+// 6: peers advertise the Versus components installed on their machine.
+// 7: launches identify a distinct Versus match.
+constexpr uint8_t kVersion = 7;
+constexpr int kVersion3Bytes = 120, kVersion4Bytes = 121, kVersion5Bytes = 125;
 constexpr uint8_t kNoDifficulty = 0xFF, kDifficulties = 5;
 constexpr unsigned kLobbyPortOffset = 2000;
 // Up to seven joiners: eight players fill the PlayerManager's 8 slots. The host's
@@ -55,10 +58,12 @@ struct Packet {
     Profile profile;         // Hello: the joiner's card
     uint8_t difficulty = kNoDifficulty;   // Launch: the host's difficulty (0..4)
     uint32_t seed = 0;       // Launch: profile.pad == 1 also enables seed zero
+    uint32_t versusCapabilities = 0;
+    uint64_t matchId = 0;
 };
 #pragma pack(pop)
 static_assert(sizeof(Profile) == 32, "lobby profile size");
-static_assert(sizeof(Packet) == kVersion4Bytes + 4, "lobby packet size");
+static_assert(sizeof(Packet) == kVersion5Bytes + 12, "lobby packet size");
 
 // The host's game mode rides in a launch's flags, so every machine loads the map
 // for the same mode (Versus opens the map's own round logic at load time).
@@ -90,9 +95,9 @@ inline int OtherVersion(const void* data, int length) {
     const uint8_t version = static_cast<const uint8_t*>(data)[4];
     return magic == kMagic && version != kVersion ? version : -1;
 }
-// The bytes of a refusal a joiner of `version` can read: versions 3 and 4 are our layout without
+// The bytes of a refusal a joiner of `version` can read: versions 3 to 6 are our layout without
 // the fields added since, so their build refusal still arrives. 0 for any other version.
-inline int RefusalBytes(int version) { return version == 3 ? kVersion3Bytes : version == 4 ? kVersion4Bytes : 0; }
+inline int RefusalBytes(int version) { return version == 3 ? kVersion3Bytes : version == 4 ? kVersion4Bytes : version == 5 ? kVersion5Bytes : version == 6 ? kVersion5Bytes + 4 : 0; }
 
 // The campaign: the host restarts a checkpoint (or loads a level) and the
 // joiners load the same map with the same checkpoint. No late join: a joiner
@@ -125,7 +130,7 @@ inline bool ParseCampaign(const void* data, int length, CampaignPacket& out) {
 }
 
 // --- host ---
-struct Member { bool used = false; uint32_t ip = 0; uint16_t port = 0, gamePort = 0; uint8_t machine = 0; uint32_t lastSeen = 0; uint32_t maps = ~0u; Profile profile{}; };
+struct Member { bool used = false; uint32_t ip = 0; uint16_t port = 0, gamePort = 0; uint8_t machine = 0; uint32_t lastSeen = 0; uint32_t maps = ~0u; Profile profile{}; uint32_t versusCapabilities = 0; };
 struct Host {
     Member members[kMaxMembers];
     // The machine number for a hello from ip:port: the one it already has, else
@@ -169,6 +174,20 @@ struct Host {
     // copies DS2DAT12.DAT in and restarts says so the next time).
     void NoteMaps(uint32_t ip, uint16_t port, uint32_t maps) {
         for (auto& m : members) if (m.used && m.ip == ip && m.port == port) m.maps = maps;
+    }
+    bool NoteVersus(uint32_t ip, uint16_t port, uint32_t capabilities) {
+        for (auto& m : members) {
+            if (!m.used || m.ip != ip || m.port != port) continue;
+            const bool changed = m.versusCapabilities != capabilities;
+            m.versusCapabilities = capabilities;
+            return changed;
+        }
+        return false;
+    }
+    const Member* VersusUnready(uint32_t now, uint32_t freshMs = 2000) const {
+        for (const auto& m : members)
+            if (m.used && (coop_versus_ready::Missing(m.versusCapabilities) || now - m.lastSeen > freshMs)) return &m;
+        return nullptr;
     }
     // The joiner's card from its hello; true when it changed.
     bool NoteProfile(uint32_t ip, uint16_t port, const Profile& p) {
@@ -282,6 +301,7 @@ struct Joiner {
     int hostMode = -1;   // the launch's game mode, -1 when the host sent none
     int hostDifficulty = -1;   // the launch's difficulty, -1 when the host sent none
     uint32_t hostSeed = 0;
+    uint64_t matchId = 0;
     bool hasHostSeed = false;
     uint16_t hostGamePort = 0;
     RosterEntry roster[kMaxMembers];
@@ -307,8 +327,14 @@ struct Joiner {
         hostGamePort = p.gamePort;
         if (state == State::Hello) state = State::Welcomed;
         if (t == Type::Launch && p.map != kNoMap) {
+            if (ModeFromFlags(p.flags) == 4 && (!p.matchId || coop_versus_ready::Missing(p.versusCapabilities) || IsArenaCode(p.map))) {
+                state = State::Refused;
+                refusal = "the host cannot launch this Versus match: required components or map support are missing";
+                return false;
+            }
             map = p.map;
             hostMode = ModeFromFlags(p.flags);
+            matchId = p.matchId;
             hostDifficulty = p.difficulty < kDifficulties ? p.difficulty : -1;
             hostSeed = p.seed;
             hasHostSeed = p.seed != 0 || p.profile.pad == 1;

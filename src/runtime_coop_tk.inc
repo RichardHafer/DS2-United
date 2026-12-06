@@ -165,12 +165,38 @@ bool BotMachine(uint32_t sm) {
     uint32_t owner = 0;
     return Read(sm + kSmOwner, &owner, 4) && IsBotEntity(owner);
 }
+// What each bot's kinesis holds, so the player's casts can tell a bot-held body apart.
+struct BotHold { uint32_t sm = 0, body = 0, entity = 0; };
+BotHold botHolds[8];
+int BotHoldCount() {
+    int n = 0;
+    for (const BotHold& h : botHolds) n += h.sm && h.body ? 1 : 0;
+    return n;
+}
+bool BotHolds(uint32_t body) {
+    if (!body) return false;
+    for (const BotHold& h : botHolds) if (h.sm && h.body == body) return true;
+    return false;
+}
+void NoteBotHold(uint32_t sm, uint32_t event, uint32_t entity) {
+    BotHold* slot = nullptr;
+    for (BotHold& h : botHolds) if (h.sm == sm) { slot = &h; break; }
+    if (event != kEventGrab) { if (slot) *slot = BotHold{}; return; }
+    if (!slot) for (BotHold& h : botHolds) if (!h.sm) { slot = &h; break; }
+    if (!slot) return;
+    slot->sm = sm;
+    slot->entity = entity;
+    slot->body = 0;
+    Read(sm + kSmBody, &slot->body, 4);
+}
+
 void NoteBotEvent(uint32_t sm, uint32_t event) {
     InterlockedIncrement(event == kEventGrab ? &botGrabs : event == kEventDrop ? &botDrops : &botLaunches);
     uint32_t owner = 0, handle = 0, vtable = 0;
     Read(sm + kSmOwner, &owner, 4);
     const uint32_t entity = Read(sm + kSmTarget, &handle, 4) && handle > 0x10010 ? handle - 0x10 : 0;
     if (entity) Read(entity, &vtable, 4);
+    NoteBotHold(sm, event, entity);
     if (InterlockedIncrement(&eventLines) <= 200)
         gate::Event("coop_tk bot %08X: %s of %08X (vtable RVA %08X)", owner, EventName(event), entity, vtable ? vtable - static_cast<uint32_t>(base) : 0u);
 }
@@ -511,8 +537,22 @@ bool PartnerHolds(uint32_t body, DWORD now) {
     }
     return false;
 }
+// The player's own casts: kinesis that grabs nothing while bots fight is traced here.
+volatile LONG ownCasts = 0, ownMisses = 0, ownBotHeld = 0, ownCastLines = 0;
+void NoteOwnCast(uint32_t sm, int mode, uint32_t hit) {
+    uint32_t owner = 0;
+    if (!Read(sm + kSmOwner, &owner, 4) || !owner || owner != LocalSlotZeroEntity()) return;
+    InterlockedIncrement(&ownCasts);
+    const bool botHeld = BotHolds(hit);
+    if (!hit) InterlockedIncrement(&ownMisses);
+    if (botHeld) InterlockedIncrement(&ownBotHeld);
+    if ((!hit || botHeld) && InterlockedIncrement(&ownCastLines) <= 80)
+        gate::Event("coop_tk your cast mode %d: %s; bots hold %d object(s) right now", mode,
+                    !hit ? "hit nothing" : "hit a body a bot holds", BotHoldCount());
+}
 uint32_t __fastcall OnCastTarget(void* sm, void*, int mode, void* out, int extra) {
     const uint32_t hit = castHook.thiscall<uint32_t>(sm, mode, out, extra);
+    NoteOwnCast(reinterpret_cast<uint32_t>(sm), mode, hit);
     if (!hit || !holdLock) return hit;
     const DWORD now = GetTickCount();
     if (!PartnerHolds(hit, now)) return hit;
@@ -595,6 +635,8 @@ void WriteDiagnostics(FILE* log) {
                  InterlockedCompareExchange(&posesNotFound, 0, 0), InterlockedCompareExchange(&posesGhost, 0, 0),
                  InterlockedCompareExchange(&posesNoBody, 0, 0), InterlockedCompareExchange(&posesFixed, 0, 0),
                  InterlockedCompareExchange(&posesOwnHold, 0, 0), InterlockedCompareExchange(&engineFaults, 0, 0));
-    if (holdLock) std::fprintf(log, "coop_tk partner_hold_lock grabs_refused=%ld\n", InterlockedCompareExchange(&castRefused, 0, 0));
+    if (holdLock) std::fprintf(log, "coop_tk partner_hold_lock grabs_refused=%ld | your casts=%ld hit nothing=%ld hit a bot-held body=%ld, bots hold %d\n",
+                               InterlockedCompareExchange(&castRefused, 0, 0), InterlockedCompareExchange(&ownCasts, 0, 0),
+                               InterlockedCompareExchange(&ownMisses, 0, 0), InterlockedCompareExchange(&ownBotHeld, 0, 0), BotHoldCount());
 }
 }  // namespace tk

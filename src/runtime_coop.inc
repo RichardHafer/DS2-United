@@ -20,14 +20,19 @@
 #include "coop_progress.h"
 #include "coop_survmusic.h"
 #include "coop_respawn_rules.h"
+#include "coop_grapple_release.h"
 #include "generated_mp_spawn_windows.h"
 #include "coop_suit_protocol.h"
 #include "coop_loadout_sync.h"
 #include "coop_bot_brain.h"
+#include "coop_input_trace.h"
+#include "coop_aimgrid.h"
 #include "coop_bot_steer.h"
 #include "coop_bot_bench.h"
 #include "coop_bot_save.h"
 #include "coop_bot_progress.h"
+#include "coop_ds1suits.h"
+#include "coop_bot_death.h"
 #include "coop_turret.h"
 #include "coop_gadgets.h"
 #include "coop_zone.h"
@@ -35,6 +40,11 @@
 #include "coop_marks.h"
 #include "coop_mpnative.h"
 #include "coop_versus.h"
+#include "coop_versus_readiness.h"
+#include "coop_versus_objective_session.h"
+#include "coop_versus_objective_native.h"
+#include "coop_versus_spawns.h"
+#include "coop_versus_loading.h"
 #include "coop_shop.h"
 #include "generated_mpmap_block.h"
 #include "generated_versus_templates.h"
@@ -42,12 +52,21 @@
 #include "coop_strips.h"
 #include "coop_arena.h"
 #include "coop_camtools.h"
+#include "coop_pad_gesture.h"
 #include "coop_debug.h"
 #include "coop_voices.h"
 #include "coop_dementia.h"
 #include "generated_dementia_records.h"
 #include "coop_client_progress.h"
 #include "coop_difficulty.h"
+#include "coop_emotes.h"
+#include "coop_emote_formation.h"
+#include "coop_downed.h"
+#include "coop_groupheal.h"
+#include "coop_downed_gun.h"
+#include "coop_camfade.h"     // [Coop] FadeBlockingPlayers (runtime_coop_bot.inc)
+#include "coop_scoreboard.h"  // [Coop] Scoreboard (runtime_coop_scoreboard.inc)
+#include "emote_decoders.h"   // the emote music: coop_emote_audio.h and the OGG/MP3 entry points
 #include <algorithm>
 #include <memory>
 #include <xaudio2.h>
@@ -58,6 +77,7 @@
 namespace coop_uniform { bool Arm(); bool BotBody(uint32_t player, uint32_t* out); bool BotSuit(uint32_t* out); bool BotDress(uint32_t player, const uint32_t* guid); int BotOtherSuit(unsigned n, uint32_t* out); int SuitIndex(const uint32_t* guid);
                          bool ArmBirth(const uint32_t* guid, const char* why); void DisarmBirth(bool countMiss); int Preload(const uint32_t* guid); }   // runtime_coop_uniform.inc
 namespace coop {
+#include "runtime_coop_relay_io.inc"
 // The companion bots' Isaacs (runtime_coop_bot.inc), known to every hook that has
 // to tell them from the player: saving, damage, death, GUID lookups, lifts. At
 // most three: the CameraManager has four viewports and Isaac holds the first.
@@ -65,6 +85,7 @@ namespace coop {
 constexpr unsigned kMaxBots = 3;
 uint32_t botEntities[kMaxBots]{};
 bool botHolding[kMaxBots]{};   // told to hold a spot: lifts do not wait for it
+bool botDown[kMaxBots]{};      // dead, its body only lies there: lifts and doors do not wait for it
 bool botInit = false, botWanted = false;
 DWORD botDiedAt = 0;   // when a bot's death state last started (runtime_coop_bot.inc OnDeathSm)
 bool IsBotEntity(uint32_t entity) {
@@ -849,7 +870,7 @@ int SendToPeers(const void* data, int length) {
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = peer.ip;
         to.sin_port = peer.port;
-        if (::sendto(dataSock, static_cast<const char*>(data), length, 0,
+        if (relay_io::Send(2, dataSock, static_cast<const char*>(data), length, 0,
                      reinterpret_cast<sockaddr*>(&to), sizeof(to)) == length)
             ++sent;
     }
@@ -880,7 +901,7 @@ void RelayToOthers(const void* data, int length, unsigned fromSlot) {
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = other.ip;
         to.sin_port = other.port;
-        if (::sendto(dataSock, static_cast<const char*>(data), length, 0,
+        if (relay_io::Send(2, dataSock, static_cast<const char*>(data), length, 0,
                      reinterpret_cast<sockaddr*>(&to), sizeof(to)) == length) {
             InterlockedIncrement(&relayForwarded);
             traffic::Note(data, length, 1);
@@ -983,8 +1004,8 @@ coop_peer::State peerReadiness;
 // number once. Clients run no director of their own (DS2Coop_NetRole).
 namespace hud { void SetRemote(const char* text); void SetOwn(const char* line); }   // runtime_coop_hud.inc
 namespace zone { void SetRemote(const coop_zone::Wire& w); }   // runtime_coop_zone.inc
-namespace mpnative { bool OnBytes(const void* data, int size); }   // runtime_coop_mpnative.inc
-namespace versus { bool OnBytes(const void* data, int size); }     // runtime_coop_versus.inc
+namespace mpnative { bool OnBytes(const void* data, int size, const coop_peers::Peer& source, bool hostEndpoint); }
+namespace versus { bool OnBytes(const void* data, int size, const coop_peers::Peer& source, bool hostEndpoint); }
 namespace botnet { constexpr int kBotSuitBytes = 32; bool OnBotSuitBytes(const void* data, int size); }   // bot suits, below
 namespace nameplate { bool OnNameBytes(const void* data, int size); }   // runtime_coop_nameplate.inc
 namespace voices { bool OnPacket(const coop_voices::Packet& p, bool fromHost); bool OnEventPacket(const void* data, int size); }   // runtime_coop_voices.inc
@@ -1055,7 +1076,7 @@ void SendReward(const survival::RewardWire& p, const coop_peers::Peer& peer) {
     to.sin_family = AF_INET;
     to.sin_addr.s_addr = peer.ip;
     to.sin_port = peer.port;
-    if (::sendto(dataSock, reinterpret_cast<const char*>(&p), sizeof(p), 0,
+    if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&p), sizeof(p), 0,
                  reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(p)) traffic::Note(&p, sizeof(p), 1);
 }
 bool ReceiveReward(const survival::RewardWire& p, unsigned slot, bool hostEndpoint) {
@@ -1924,6 +1945,15 @@ bool LevelChangePending() {
     unsigned char pending = 0;
     return loop && Read(loop + 0x209, &pending, 1) && pending;
 }
+// The zone set (StreamSetManager [0x0201C0BC], sets at +0x10, set 0) with nothing queued, loading or
+// unloading (Set::WorkComplete 0x007578E0: +0x99C, +0xC8, +0x240 all zero). Our own stream loads wait
+// for it: the set loads its members one at a time and waits for each one's ALL_DISPATCHED, which a
+// stream posts once, so a member we load first (directly or as a parent) stalls the set for good.
+bool ZoneSetIdle() {
+    uint32_t manager = 0, sets = 0, zone = 0, queued = 1, unloading = 1, pending = 1;
+    if (!Read(base + 0x1C1C0BC, &manager, 4) || !manager || !Read(manager + 0x10, &sets, 4) || !sets || !Read(sets, &zone, 4) || !zone) return true;
+    return Read(zone + 0x99C, &queued, 4) && Read(zone + 0xC8, &unloading, 4) && Read(zone + 0x240, &pending, 4) && !queued && !unloading && !pending;
+}
 // A stream handle's state (StreamManager handle table +0x5C/+0x60, nodes {handle, stream, next}; stream +0x24, 3 = loaded).
 int StreamStatus(uint32_t handle) {
     uint32_t manager = 0, table = 0, buckets = 0, node = 0;
@@ -2287,6 +2317,7 @@ DWORD Window(DWORD lan, DWORD cap = 3000) {
 }  // namespace netclock
 namespace npcs { struct LocalClass; const LocalClass* LocalByVtable(uint32_t vtable); const LocalClass* LocalByDescriptor(uint32_t descriptor); bool LocalNeutral(uint32_t vtable); }   // runtime_coop_npcs.inc
 namespace bot { bool ApplyKongStasis(uint32_t entity, float factor, float duration); }
+namespace scoreboard { void OnHit(const void* damage, uint32_t component, float before, float after); void OnDown(uint8_t key); void OnRevive(uint8_t reviverKey); }   // runtime_coop_scoreboard.inc
 #include "runtime_coop_hits.inc"
 namespace mirror { extern bool actionOutcomes; }
 #include "runtime_coop_storyobjects.inc"
@@ -2297,12 +2328,23 @@ namespace catchup { bool PullTo(const float* at, const char* why); }            
 namespace catchup { const char* StageChurchIsaac(uint32_t player, const float* at); }
 namespace bot { void WritePad(); bool TakesDamage(uint32_t entity, const void* damage); void NoteDeathRefused(); void OnRestart(); bool HidesInThisScene();
                 bool RefuseHitOnHuman(uint32_t target, const void* damage, const char* where); void SetNoDamageToHumans(bool on); }   // runtime_coop_bot.inc
+namespace downed {   // runtime_coop_downed.inc
+bool Owns(uint32_t entity);
+bool OnHealthApply(void* component, uint32_t owner, const void* damage);
+int GateDamage(uint32_t entity, const void* damage);
+bool BotFloorHit(uint32_t entity, float amount, float current, float max);
+bool BotTick(unsigned index, uint32_t entity, const coop_bot::Vec3& self, DWORD now, coop_bot::Command& command);
+bool OnStartSequence(uint32_t player, uint32_t sequence);
+void NoteDeathMessage(uint32_t owner, uint32_t message);
+void OnRestart();
+}
 #include "runtime_coop_spawnwin.inc"
 namespace arena { bool RunningNow(); bool BlocksHallucination(uint32_t hash); }   // runtime_coop_arena.inc
 #include "runtime_coop_gate.inc"
 namespace overlay { void ShowHint(const char* what, const char* why, const char* fix, DWORD ms);
                     bool ShowPage(const char* title, const char* const* lines, int count, DWORD ms); }   // runtime_coop_overlay.inc
 namespace lobby { int SurvivalCheck(const char* map, int mode, char (&why)[240], char (&fix)[200]); }   // runtime_coop_lobby.inc
+namespace lobby { bool VersusTeamsReady(char (&why)[240], char (&fix)[200]); }
 #include "runtime_coop_notice.inc"
 namespace mirror { void OnLocalDirect(uint32_t hash, const void* message, uint32_t target); void OnLocalCall(const uint32_t* guid, uint32_t callId, uint32_t a0, uint32_t a1, const char* what, bool anyMachine, bool journal); }
 #include "runtime_coop_ghosttrigger.inc"
@@ -2369,6 +2411,10 @@ constexpr size_t kPacketSizes[] = {
     sizeof(coop_template::Packet), sizeof(level::Packet), sizeof(mirror::Packet), sizeof(streams::Packet), sizeof(streams::vis::Packet),
     sizeof(tk::Packet), sizeof(tk::PosePacket), sizeof(loadsync::Packet), sizeof(removals::Packet), sizeof(restsync::Packet), sizeof(regen::Packet),
     sizeof(coop_loadout::BotPacket), sizeof(lights::Packet)};
+namespace emotes { bool OnBytes(const void* data, int size, unsigned slot, DWORD now); }   // runtime_coop_emotes.inc
+namespace downed { bool OnBytes(const void* data, int size, unsigned slot, DWORD now); }   // runtime_coop_downed.inc
+namespace groupheal { bool OnBytes(const void* data, int size, unsigned slot, DWORD now); }   // runtime_coop_groupheal.inc
+namespace scoreboard { bool OnBytes(const void* data, int size, unsigned slot, DWORD now); }   // runtime_coop_scoreboard.inc
 namespace mesh { constexpr int kPacketBytes = 24 + 16 * static_cast<int>(coop_peers::kMaxPeers - 1); bool OnBytes(const void* data, int size, unsigned slot, DWORD now); void Tick(DWORD now); void OnPartnersReset(); }   // runtime_coop_mesh.inc
 constexpr bool PacketSizesDistinct() {
     for (size_t i = 0; i < std::size(kPacketSizes); ++i)
@@ -2378,6 +2424,8 @@ constexpr bool PacketSizesDistinct() {
 }
 static_assert(PacketSizesDistinct(), "Two co-op packets share a size");
 volatile LONG receiveBacklogs = 0;
+namespace master_admission { bool ProtectedHost(); bool ProtectedJoin(); }
+namespace objective_net { bool OnBytes(const void*, int, const coop_peers::Peer&, bool); }
 void ExchangePlayerState() {
     if (dataSock == INVALID_SOCKET) return;
     const uint32_t player = LocalCampaignPlayer();
@@ -2388,7 +2436,7 @@ void ExchangePlayerState() {
     for (; drained < 16; ++drained) {
         unsigned char buffer[512]{};   // the Versus roster is 272 bytes, the level announcement 168; a larger datagram fails as WSAEMSGSIZE
         int fromLen = sizeof(from);
-        const int got = ::recvfrom(dataSock, reinterpret_cast<char*>(buffer), sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
+        const int got = relay_io::Receive(2, dataSock, reinterpret_cast<char*>(buffer), sizeof(buffer), 0, reinterpret_cast<sockaddr*>(&from), &fromLen);
         if (got <= 0) {
             // An ICMP "port unreachable" for an earlier send (a partner not up yet) and an
             // oversized datagram each fail one call; the datagrams behind them are still queued.
@@ -2401,13 +2449,15 @@ void ExchangePlayerState() {
         // first packet.
         coop_peers::Peer* source = nullptr;
         if (from.sin_family == AF_INET)
-            source = peerTable.ReceiveSource(from.sin_addr.s_addr, from.sin_port, now, IsHost(),
+            source = peerTable.ReceiveSource(from.sin_addr.s_addr, from.sin_port, now, IsHost() && !master_admission::ProtectedHost(),
                                              peerReadiness.token, buffer, got);
         if (!source) { InterlockedIncrement(&dataRejected); continue; }
         const unsigned slot = PeerSlot(source);
         const bool fromHostEndpoint = !IsHost() && peerPort &&
             source->Is(peerIp, htons(static_cast<u_short>(peerPort + kDataPortOffset)));
         bool accepted = false;
+        uint32_t protocolMagic = 0;
+        if (got >= 4) std::memcpy(&protocolMagic, buffer, 4);
         uint32_t rewardMagic = 0, capsuleMagic = 0, leadMagic = 0, worldMagic = 0, poolMagic = 0, aimMagic = 0, survMagic = 0, voiceMagic = 0, voiceEventMagic = 0;
         if (got == static_cast<int>(sizeof(survival::RewardWire))) std::memcpy(&rewardMagic, buffer, 4);
         if (got == static_cast<int>(sizeof(survival_capsules::Snapshot))) std::memcpy(&capsuleMagic, buffer, 4);
@@ -2418,8 +2468,22 @@ void ExchangePlayerState() {
         if (got == static_cast<int>(sizeof(cutscene::leadinput::Packet))) std::memcpy(&leadMagic, buffer, 4);
         if (got == static_cast<int>(sizeof(hits::WorldPacket)) || got == static_cast<int>(sizeof(hits::terminalprop::Packet))) std::memcpy(&worldMagic, buffer, 4);
         if (got == static_cast<int>(sizeof(necro::PoolPacket))) std::memcpy(&poolMagic, buffer, 4);
-        if (story_objects::Receive(buffer, got, slot)) {
+        if (protocolMagic == coop_versus_objective_protocol::kMagic) {
+            accepted = objective_net::OnBytes(buffer, got, *source, fromHostEndpoint);
+        } else if (protocolMagic == coop_versus_spawns::kMagic) {
+            accepted = versus_spawns::OnBytes(buffer, got, *source, fromHostEndpoint);
+        } else if (protocolMagic == coop_versus::kMagic) {
+            accepted = versus::OnBytes(buffer, got, *source, fromHostEndpoint);
+        } else if (story_objects::Receive(buffer, got, slot)) {
             accepted = true;
+        } else if (emotes::OnBytes(buffer, got, slot, now)) {
+            accepted = true;   // an emote starts or stops (the magic decides; relayed inside)
+        } else if (downed::OnBytes(buffer, got, slot, now)) {
+            accepted = true;   // a downed body's state or a revive request (the magic decides; relayed inside)
+        } else if (scoreboard::OnBytes(buffer, got, slot, now)) {
+            accepted = true;   // a machine's counts for the game over table (relayed inside)
+        } else if (groupheal::OnBytes(buffer, got, slot, now)) {
+            accepted = true;   // a partner's or a host bot's med pack ([Coop] GroupHeal; relayed inside)
         } else if (got == mesh::kPacketBytes && fromHostEndpoint && mesh::OnBytes(buffer, got, slot, now)) {
             accepted = true;   // the host's session table and seed (told apart by the magic)
         } else if (rewardMagic == survival::kRewardMagic) {
@@ -2499,10 +2563,8 @@ void ExchangePlayerState() {
         } else if (got == 32 && uselock::OnBytes(buffer, got, slot, now, fromHostEndpoint)) {
             accepted = true;   // a partner at a hacking panel, node door or eye poke machine, or leaving it
             if (IsHost()) RelayToOthers(buffer, got, slot);
-        } else if (got == static_cast<int>(sizeof(coop_mpnative::Packet)) && mpnative::OnBytes(buffer, got)) {
+        } else if (got == static_cast<int>(sizeof(coop_mpnative::Packet)) && mpnative::OnBytes(buffer, got, *source, fromHostEndpoint)) {
             accepted = true;   // a Versus roster entry or the host's roster
-        } else if (got == static_cast<int>(sizeof(coop_versus::Packet)) && versus::OnBytes(buffer, got)) {
-            accepted = true;   // a Versus match event (scoring, rounds, respawn points)
         } else if (got == sizeof(hits::KongStasis) && hits::OnKongStasis(buffer, slot)) {
             accepted = true;
             RelayToOthers(buffer, got, slot);
@@ -2527,9 +2589,9 @@ void ExchangePlayerState() {
             // A rejected heartbeat must not change the identity used by other protocols.
             // Into this peer's own state. Every partner has its own handshake,
             // and none of them can shut another out.
-            accepted = packet.magic == coop_peer::kMagic && peerRuntime[slot].readiness.Accept(packet, now);
+            accepted = packet.magic == coop_peer::kMagic && peerTable.CanIdentify(*source, packet.token) && peerRuntime[slot].readiness.Accept(packet, now);
             if (accepted) {
-                if (source->token != packet.token) source->machine = 0xFFFFFFFFu;
+                if (source->token != packet.token) source->machine = source->expectedMachine;
                 peerTable.Identify(*source, packet.token, 0xFFFFFFFFu);
                 InterlockedIncrement(&readinessReceived);
                 MirrorPrimaryReadiness();
@@ -2580,7 +2642,7 @@ void ExchangePlayerState() {
                 // retransmitting until it hears back, so an ack only for the
                 // one that happened to arrive first would leave it shouting.
                 const auto ack = coop_death::MakeAck(packet, peerReadiness.token);
-                if (::sendto(dataSock, reinterpret_cast<const char*>(&ack), sizeof(ack), 0,
+                if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&ack), sizeof(ack), 0,
                              reinterpret_cast<sockaddr*>(&from), sizeof(from)) == sizeof(ack))
                     InterlockedIncrement(&deathAcksOut);
             }
@@ -2711,7 +2773,7 @@ void ExchangePlayerState() {
                 // Anything that defers the reply to the next poll measures the
                 // local frame time as if it were the peer's distance.
                 const auto reply = coop_ping::MakeReply(packet, peerReadiness.token, now);
-                if (::sendto(dataSock, reinterpret_cast<const char*>(&reply), sizeof(reply), 0,
+                if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&reply), sizeof(reply), 0,
                              reinterpret_cast<sockaddr*>(&from), sizeof(from)) == sizeof(reply))
                     InterlockedIncrement(&pingReplied);
             } else if (accepted && peerRuntime[slot].link.OnReply(packet, now)) {
@@ -2745,7 +2807,10 @@ void ExchangePlayerState() {
             std::memcpy(&in, buffer, sizeof(in));
             const bool relayed = (in.machine & kRelayBit) != 0;
             accepted = in.magic == kStateMagic && in.token && in.token != peerReadiness.token &&
-                       (relayed ? fromHostEndpoint : in.token == source->token) && std::isfinite(in.x) && std::isfinite(in.y) &&
+                       (relayed ? fromHostEndpoint && (in.machine & ~kRelayBit) < coop_peers::kMaxPeers &&
+                                  (in.machine & ~kRelayBit) != machineIndex : in.token == source->token &&
+                                  peerTable.CanClaimMachine(*source, in.machine, machineIndex) && (in.machine != 0 || fromHostEndpoint)) &&
+                       std::isfinite(in.x) && std::isfinite(in.y) &&
                        std::isfinite(in.z) && std::isfinite(in.yaw) && std::isfinite(in.forward[0]) &&
                        std::isfinite(in.forward[1]) && std::isfinite(in.forward[2]);
             if (accepted) {
@@ -2775,7 +2840,7 @@ void ExchangePlayerState() {
                             to.sin_family = AF_INET;
                             to.sin_addr.s_addr = other.ip;
                             to.sin_port = other.port;
-                            if (::sendto(dataSock, reinterpret_cast<const char*>(&forward),
+                            if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&forward),
                                          sizeof(forward), 0, reinterpret_cast<sockaddr*>(&to),
                                          sizeof(to)) == sizeof(forward))
                                 InterlockedIncrement(&relayForwarded);
@@ -2815,8 +2880,7 @@ void ExchangePlayerState() {
         if (!partnerAddrKnown) { partnerAddr = from; partnerAddrKnown = true; }
     }
     if (drained == 16) {
-        u_long pendingBytes = 0;
-        if (::ioctlsocket(dataSock, FIONREAD, &pendingBytes) == 0 && pendingBytes)
+        if (relay_io::DataBacklog(dataSock))
             InterlockedIncrement(&receiveBacklogs);
     }
     // A partner heard for the first time (a joiner, or one back with a new token) gets the
@@ -2878,7 +2942,7 @@ void ExchangePlayerState() {
         to.sin_family = AF_INET;
         to.sin_addr.s_addr = peer.ip;
         to.sin_port = peer.port;
-        if (::sendto(dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
+        if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
                      reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(packet))
             InterlockedIncrement(&pingSent);
     }
@@ -2902,7 +2966,7 @@ void ExchangePlayerState() {
             to.sin_family = AF_INET;
             to.sin_addr.s_addr = peer.ip;
             to.sin_port = peer.port;
-            if (::sendto(dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
+            if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&packet), sizeof(packet), 0,
                          reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(packet))
                 InterlockedIncrement(&readinessSent);
         }
@@ -2959,13 +3023,20 @@ void __fastcall OnSocketDtor(void*, void*) {
 }
 
 // TNL::NetError: 0 ok, 2 would block, 3 not open
+volatile LONG unadmittedGamePackets = 0;
+bool GameEndpointAllowed(uint32_t ip, unsigned port) {
+    if (!master_admission::ProtectedHost() && !master_admission::ProtectedJoin()) return true;
+    if (!ip || !port || port > 65535 - kDataPortOffset) return false;
+    return peerTable.AdmittedEndpoint(ip, htons(static_cast<u_short>(port + kDataPortOffset)), machineIndex);
+}
 int __fastcall OnSocketSendto(void*, void*, const Address* to, const unsigned char* buffer, int length, int) {
     if (udp == INVALID_SOCKET || !to || !buffer || length <= 0) return 3;
+    if (!GameEndpointAllowed(to->ip, to->port)) { InterlockedIncrement(&unadmittedGamePackets); return 2; }
     sockaddr_in remote{};
     remote.sin_family = AF_INET;
     remote.sin_addr.s_addr = to->ip;
     remote.sin_port = htons(static_cast<u_short>(to->port));
-    const int sent = ::sendto(udp, reinterpret_cast<const char*>(buffer), length, 0, reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
+    const int sent = relay_io::Send(1, udp, reinterpret_cast<const char*>(buffer), length, 0, reinterpret_cast<sockaddr*>(&remote), sizeof(remote));
     if (sent < 0) { InterlockedExchange(&lastSendError, static_cast<LONG>(WSAGetLastError())); InterlockedIncrement(&sendErrors); return 3; }
     InterlockedIncrement(&packetsSent);
     return 0;
@@ -2983,14 +3054,19 @@ int __fastcall OnSocketRecvfrom(void*, void*, Address* from, unsigned char* buff
     // or one dead peer would cut every tick's reading short.
     for (int tries = 0; tries < 16; ++tries) {
         int remoteSize = sizeof(remote);
-        got = ::recvfrom(udp, reinterpret_cast<char*>(buffer), size, 0, reinterpret_cast<sockaddr*>(&remote), &remoteSize);
-        if (got >= 0) break;
+        got = relay_io::Receive(1, udp, reinterpret_cast<char*>(buffer), size, 0, reinterpret_cast<sockaddr*>(&remote), &remoteSize);
+        if (got >= 0) {
+            if (remote.sin_family == AF_INET && GameEndpointAllowed(remote.sin_addr.s_addr, ntohs(remote.sin_port))) break;
+            InterlockedIncrement(&unadmittedGamePackets);
+            got = -1;
+            continue;
+        }
         const int error = WSAGetLastError();
         if (error == WSAEWOULDBLOCK) return 2;
         if (error != WSAECONNRESET && error != WSAEMSGSIZE) return 3;
         InterlockedIncrement(&receiveSkipped);
     }
-    if (got < 0) return 3;
+    if (got < 0) return 2;
     from->ip = remote.sin_addr.s_addr;
     from->port = ntohs(remote.sin_port);
     if (received) *received = got;
@@ -3426,8 +3502,10 @@ namespace laserdiag { void OwnerStates(uint32_t actor, char* out, size_t size); 
 #include "runtime_coop_voices.inc"
 #include "runtime_coop_dementia.inc"
 #include "runtime_coop_survmusic.inc"
+namespace ds1level { extern bool inOurLevel; }   // runtime_coop_ds1level.inc
 #include "runtime_coop_respawn.inc"
 #include "runtime_coop_spectate.inc"
+#include "runtime_coop_grapple.inc"
 #include "runtime_coop_clientprogress.inc"
 #include "runtime_coop_bugreport.inc"
 #include "runtime_coop_objectives.inc"
@@ -3501,9 +3579,22 @@ void ResetPartners() {
 // Every machine dials every other one (as DS2_Coop_4P_Local.cmd does): TNL does
 // not forward a ghost, so the bodies need a full mesh. The side channel learns
 // each partner's data port too.
-void AddDial(uint32_t ip, unsigned port) {
-    if (!ip || !port || dialledCount >= kMaxDialled) return;
-    for (unsigned i = 0; i < dialledCount; ++i) if (dialledIps[i] == ip && dialledPorts[i] == port) return;
+void AddDial(uint32_t ip, unsigned port, uint32_t expectedMachine = 0xFFFFFFFFu) {
+    if (!ip || !port || port > 65535 - kDataPortOffset) return;
+    bool alreadyDialled = false;
+    for (unsigned i = 0; i < dialledCount; ++i) alreadyDialled |= dialledIps[i] == ip && dialledPorts[i] == port;
+    if (!alreadyDialled && dialledCount >= kMaxDialled) return;
+    if (expectedMachine != 0xFFFFFFFFu) {
+        const bool existed = peerTable.Find(ip, htons(static_cast<u_short>(port + kDataPortOffset))) != nullptr;
+        auto* peer = peerTable.Configure(ip, htons(static_cast<u_short>(port + kDataPortOffset)), GetTickCount());
+        if (!peer || !peerTable.BindMachine(*peer, expectedMachine, machineIndex)) {
+            if (peer && !existed) *peer = coop_peers::Peer{};
+            gate::Event("coop dial refused: conflicting machine %u for endpoint %08X:%u", expectedMachine, ip, port);
+            return;
+        }
+        peer->configured = 1;
+    }
+    if (alreadyDialled) return;
     // filled before it is counted: with a running session the redial loop may read it
     const unsigned i = dialledCount;
     dialledIps[i] = ip;
@@ -3525,6 +3616,7 @@ bool ConfigureSolo() {
     if (!RoleChangeAllowed("solo")) return false;
     network = false;
     ResetPartners();
+    master_admission::Leave();
     machineIndex = 0;
     ApplyRole("solo from the menu");
     return true;
@@ -3557,14 +3649,14 @@ bool ConfigureAsHost() {
 bool ConfigureHostDials(const coop_lobby::RosterEntry* roster, unsigned count) {
     if (HostSessionRunning() || (LauncherHost() && network)) {
         const unsigned before = dialledCount;
-        for (unsigned i = 0; i < count; ++i) if (roster[i].machine) AddDial(roster[i].ip, roster[i].gamePort);
+        for (unsigned i = 0; i < count; ++i) if (roster[i].machine) AddDial(roster[i].ip, roster[i].gamePort, roster[i].machine);
         InterlockedExchangeAdd(&hostSessionDials, static_cast<LONG>(dialledCount - before));
         gate::Event("coop host dials %s %08X: %u new, %u dialled; the redial loop connects them", LauncherHost() ? "as the launcher's host, session" : "in the running session",
                     session, dialledCount - before, dialledCount);
         return true;
     }
     if (!RoleChangeAllowed("host dials") || !network || !IsHost()) return false;
-    for (unsigned i = 0; i < count; ++i) if (roster[i].machine) AddDial(roster[i].ip, roster[i].gamePort);
+    for (unsigned i = 0; i < count; ++i) if (roster[i].machine) AddDial(roster[i].ip, roster[i].gamePort, roster[i].machine);
     ApplyRole("host dials the roster");
     return true;
 }
@@ -3575,7 +3667,7 @@ bool ConfigureAsClient(unsigned hostIp, unsigned hostPort, unsigned machine, con
         InterlockedIncrement(&launcherClientKeeps);
         const unsigned before = dialledCount;
         for (unsigned i = 0; i < count; ++i)
-            if (roster[i].machine && roster[i].machine != machine) AddDial(roster[i].ip, roster[i].gamePort);
+            if (roster[i].machine && roster[i].machine != machine) AddDial(roster[i].ip, roster[i].gamePort, roster[i].machine);
         gate::Event("coop role client kept: the launcher (DS2COOP) started this copy as machine %u (the lobby numbered it %u); host %08X:%u, %u new dial(s), %u dialled",
                     machineIndex, machine, static_cast<unsigned>(ntohl(hostIp)), hostPort, dialledCount - before, dialledCount);
         return true;
@@ -3584,14 +3676,14 @@ bool ConfigureAsClient(unsigned hostIp, unsigned hostPort, unsigned machine, con
     network = true;
     ResetPartners();
     machineIndex = machine ? machine : 1;
-    AddDial(hostIp, hostPort);
+    AddDial(hostIp, hostPort, 0);
     // the template exchange talks to the host
     partnerAddr.sin_family = AF_INET;
     partnerAddr.sin_addr.s_addr = hostIp;
     partnerAddr.sin_port = htons(static_cast<u_short>(hostPort + kDataPortOffset));
     partnerAddrKnown = true;
     for (unsigned i = 0; i < count; ++i)
-        if (roster[i].machine && roster[i].machine != machineIndex) AddDial(roster[i].ip, roster[i].gamePort);
+        if (roster[i].machine && roster[i].machine != machineIndex) AddDial(roster[i].ip, roster[i].gamePort, roster[i].machine);
     ApplyRole("client from the menu lobby");
     return true;
 }
@@ -3603,9 +3695,16 @@ int NetRole() { return !network ? 0 : IsHost() ? 1 : 2; }
 #include "runtime_coop_lobby.inc"
 #include "runtime_coop_arena.inc"
 #include "runtime_coop_debugmenu.inc"
+#include "runtime_coop_emotes.inc"
 #include "enemy_speed.h"
 #include "runtime_coop_enemyspeed.inc"
 #include "runtime_coop_scenedamage.inc"
+#include "runtime_coop_zonetest.inc"
+#include "runtime_coop_ds1level.inc"
+#include "runtime_coop_ds1audio.inc"
+#include "runtime_coop_downed.inc"
+#include "runtime_coop_downed_gun.inc"
+#include "runtime_coop_groupheal.inc"
 #include "runtime_coop_menu.inc"
 #include "runtime_coop_gamemode.inc"
 #include "runtime_coop_mpnative.inc"
@@ -3615,7 +3714,14 @@ int NetRole() { return !network ? 0 : IsHost() ? 1 : 2; }
 #include "runtime_coop_loadout.inc"
 #include "runtime_coop_matchend.inc"
 #include "runtime_coop_versus.inc"
+#include "runtime_coop_versus_objectives.inc"
+#include "runtime_coop_versus_objective_net.inc"
+#include "runtime_coop_versus_spawns.inc"
+#include "runtime_coop_master.inc"
+#include "runtime_coop_master_admission.inc"
+#include "runtime_coop_master_relay.inc"
 #include "runtime_coop_progress.inc"
+#include "runtime_coop_scoreboard.inc"
 #include "runtime_coop_mpsuit.inc"
 #include "runtime_coop_arenarec.inc"
 #include "runtime_coop_camtools.inc"
@@ -3786,6 +3892,7 @@ volatile LONG connectNoticesSkipped = 0;
 
 void Poll() {
     if (!installed || faulted) return;
+    relay_io::Pump();
     ExchangePlayerState();
     gate::Tick(GetTickCount());   // repeat votes, release what everybody reached
     laserdiag::Tick(GetTickCount());
@@ -3795,6 +3902,7 @@ void Poll() {
     streams::Tick(GetTickCount());
     tk::Tick(GetTickCount());
     hits::Tick(GetTickCount());
+    hits::AfterHits();   // the hits of the last frame: scaled amounts put back, kills and weapon credit
     loadsync::Tick(GetTickCount());
     story_objects::Tick(GetTickCount());
     removals::Tick(GetTickCount());
@@ -3836,6 +3944,9 @@ void Poll() {
     arena::Tick(GetTickCount());      // a running campaign arena: doors locked, rooms held
     debugmenu::Tick();                // the debug menu ([Debug] Key, Insert)
     enemyspeed::Tick();               // enemy speed per kind and mode ([EnemySpeed])
+    zonetest::Tick(GetTickCount());   // a DS1 zone as a loose stream ([ZoneTest], off by default)
+    ds1level::Tick(GetTickCount());   // DS1 chapter 1 as an own level ([DS1Level], off by default)
+    ds1audio::Tick(GetTickCount());
     lifetime::Tick(GetTickCount());   // how many corpses and body parts stay ([Lifetime])
     if (!IsHost()) {               // a client's music follows the host's state
         static LONG musicSeen = 0;
@@ -3854,6 +3965,10 @@ void Poll() {
     escalation::Tick(GetTickCount());   // the survival escalation's factors for the wave
     mpmap::Tick(GetTickCount());   // a multiplayer map in single player, on the double key press
     shop::Tick(GetTickCount());    // the supply terminal: keys, purchases, the panel's View
+    emotes::Tick(GetTickCount());  // the emote wheel, emotes on Isaac, the partners' and the bots'
+    downed::Tick(GetTickCount());  // downed bodies, bleeding out and revives ([Downed])
+    groupheal::Tick(GetTickCount());   // med packs heal the others nearby ([Coop] GroupHeal)
+    scoreboard::Tick(GetTickCount());   // the game over table ([Coop] Scoreboard)
     zone::Tick(GetTickCount());    // Hold the Zone: ring, locator line, the partners' copy
     marks::Tick(GetTickCount());   // the zone and the capsules as waypoints on the screen
     npcwatch::Tick(GetTickCount());   // a line for every enemy that appears, tripods followed
@@ -3861,6 +3976,9 @@ void Poll() {
     objonce::Tick(GetTickCount()); // the MP maps' objective chain once per round; a late joiner's catch-up
     mpnative::Tick(GetTickCount());   // Versus: the roster, the local team
     versus::Tick(GetTickCount());     // Versus: MP bits, scores, rounds, respawn points, team groups
+    objective_net::Tick(GetTickCount());
+    versus_spawns::Tick(GetTickCount());
+    master::Tick(GetTickCount());
     hud::Tick(GetTickCount());     // the survival status line at the top centre
     nameplate::Tick(GetTickCount());   // names over the partners' and bots' heads
     voices::Tick(GetTickCount());      // the voice packs' lines, in 3D
@@ -4000,6 +4118,7 @@ void Poll() {
                              InterlockedCompareExchange(&frontendTickSkips, 0, 0), InterlockedCompareExchange(&partnerRedials, 0, 0), InterlockedCompareExchange(&packetsSent, 0, 0),
                              InterlockedCompareExchange(&packetsReceived, 0, 0), InterlockedCompareExchange(&receiveCalls, 0, 0), InterlockedCompareExchange(&receiveSkipped, 0, 0), InterlockedCompareExchange(&sendErrors, 0, 0),
                              InterlockedCompareExchange(&lastSendError, 0, 0), InterlockedCompareExchange(&bindError, 0, 0));
+    AppendReport(report, sizeof(report), used, " unadmitted_game_packets=%ld", InterlockedCompareExchange(&unadmittedGamePackets, 0, 0));
     for (uint32_t i = 0; i < pending && i < 2 && used < sizeof(report) - 40; ++i) {
         uint32_t connection = 0, state = 0;
         if (!Read(pendingArray + 4 * i, &connection, 4) || !connection || !Read(connection + kConnectionState, &state, 4)) break;
@@ -4413,6 +4532,7 @@ bool Install(FILE* log, const std::string& ini) {
     hits::enabled = GetPrivateProfileIntA("Coop", "ReportHits", 0, ini.c_str()) != 0;
     hits::applyHits = GetPrivateProfileIntA("Coop", "ApplyHits", 0, ini.c_str()) != 0;
     hits::worldHits = GetPrivateProfileIntA("Coop", "WorldHits", 1, ini.c_str()) != 0;
+    hits::clientLoot = GetPrivateProfileIntA("Coop", "ClientCorpseLoot", 1, ini.c_str()) != 0;
     hits::propHits = GetPrivateProfileIntA("Coop", "WorldPropHits", 0, ini.c_str()) != 0;
     hits::kongShared = GetPrivateProfileIntA("Coop", "ShareTormentorArm", 0, ini.c_str()) != 0;
     std::fprintf(log, "coop share_tormentor_arm=%d (the Tormentor's arm health after a hit reaches every machine's Tormentor)\n", hits::kongShared ? 1 : 0);
@@ -4645,6 +4765,7 @@ bool Install(FILE* log, const std::string& ini) {
         std::fprintf(log, "coop HostNPCs installation failed; plugin polling disabled\n");
     }
     hits::Install(log);
+    grapple::Install(log, ini);
     gate::Install(log, ini);
     checkpoint::Install(log, ini);
     level::Install(log, ini);
@@ -4707,8 +4828,16 @@ bool Install(FILE* log, const std::string& ini) {
     lifetime::Install(log, ini);
     arena::Install(log, ini);
     debugmenu::Install(log, ini);
+    emotes::Install(log, ini);
     enemyspeed::Install(log, ini);
     scenedamage::Install(log, ini);
+    zonetest::Install(log, ini);
+    ds1level::Install(log, ini);
+    ds1audio::Install(log, ini);
+    downed::Install(log, ini);
+    groupheal::Install(log, ini);
+    scoreboard::Install(log, ini);
+    bot::InstallPlayerFade(log, ini);   // players in the way of the camera, bots or none
     survmusic::Install(log, ini);
     respawn::Install(log, ini);
     spectate::Install(log, ini);
@@ -4729,6 +4858,9 @@ bool Install(FILE* log, const std::string& ini) {
     mappictures::Install(log, ini);
     loadout::Install(log, ini);
     versus::Install(log, ini);
+    if (mpnative::enabled) objective_native::Install(log);
+    if (mpnative::enabled) versus_spawns::Install(log);
+    master::Install(log, ini);
     progress::Install(log, ini);
     mpsuit::Install(log, ini);
     escalation::Install(log);
@@ -4794,8 +4926,15 @@ void WriteDiagnostics(FILE* log) {
     lifetime::WriteDiagnostics(log);
     arena::WriteDiagnostics(log);
     debugmenu::WriteDiagnostics(log);
+    emotes::WriteDiagnostics(log);
     enemyspeed::WriteDiagnostics(log);
     scenedamage::WriteDiagnostics(log);
+    zonetest::WriteDiagnostics(log);
+    ds1level::WriteDiagnostics(log);
+    ds1audio::WriteDiagnostics(log);
+    downed::WriteDiagnostics(log);
+    groupheal::WriteDiagnostics(log);
+    scoreboard::WriteDiagnostics(log);
     survmusic::WriteDiagnostics(log);
     respawn::WriteDiagnostics(log);
     spectate::WriteDiagnostics(log);
@@ -4816,6 +4955,10 @@ void WriteDiagnostics(FILE* log) {
     mappictures::WriteDiagnostics(log);
     loadout::WriteDiagnostics(vlog::Or(log));
     versus::WriteDiagnostics(vlog::Or(log));
+    objective_native::WriteDiagnostics(log);
+    objective_net::WriteDiagnostics(log);
+    versus_spawns::WriteDiagnostics(log);
+    master::WriteDiagnostics(log);
     progress::WriteDiagnostics(log);
     mpsuit::WriteDiagnostics(log);
     escalation::WriteDiagnostics(log);
@@ -4868,6 +5011,7 @@ void WriteDiagnostics(FILE* log) {
     renderstall::WriteDiagnostics(log);
     tk::WriteDiagnostics(log);
     npcs::WriteTargetFilterDiagnostics(log);
+    grapple::WriteDiagnostics(log);
     loadsync::WriteDiagnostics(log);
     ghostclock::WriteDiagnostics(log);
     crashdump::WriteDiagnostics(log);

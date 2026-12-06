@@ -43,6 +43,13 @@
 #include <share.h>
 #include <string>
 #include <vector>
+#include "coop_master_client.h"
+#include "coop_master_relay.h"
+#include "coop_relay_socket.h"
+#include "coop_master_admission.h"
+#include "coop_profile_store.h"
+#include "coop_versus_journal.h"
+#include "generated_stream_requirements.h"
 
 extern "C" IMAGE_DOS_HEADER __ImageBase;   // this module, for the lobby build id
 #include "../third_party/safetyhook/safetyhook.hpp"
@@ -58,6 +65,7 @@ extern "C" IMAGE_DOS_HEADER __ImageBase;   // this module, for the lobby build i
 #include "generated_scripted_containers.h"
 #include "generated_death_messages.h"   // the messages a level expects from its enemies
 #include "generated_fx_colors.h"        // [Visuals] effect and blood colours
+#include "generated_shop_icons.h"       // [Shop] Icons: the game's item icons, by size and hash
 #include "spawn_watchdog.h"             // the state machine layout (the laser diagnostics read the owner's states)
 
 namespace {
@@ -657,3 +665,6 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     }
     return TRUE;
 }
+
+// Last on purpose: the vendored audio decoders and their macros (emote_decoders.h).
+#include "emote_decoders.inc"

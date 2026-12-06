@@ -253,6 +253,9 @@ void BehindDoors() {
     const float near[3] = {-2, 0, 0}, behind[3] = {2, 0, 0}, far[3] = {9, 0, 0}, upstairs[3] = {2, 5, 0}, unknown[3] = {22, 0, 0};
     assert(!BehindLockedDoor(a, nullptr, near) && BehindLockedDoor(a, nullptr, behind));
     assert(!BehindLockedDoor(a, nullptr, far) && !BehindLockedDoor(a, nullptr, upstairs) && !BehindLockedDoor(a, nullptr, unknown));
+    // beside the door behind its wall, over 6 m from its middle; past 8 m to the side it is another room
+    const float besideWall[3] = {2, 0, 7}, wideAside[3] = {2, 0, 10}, beforeWall[3] = {-2, 0, 7};
+    assert(BehindLockedDoor(a, nullptr, besideWall) && !BehindLockedDoor(a, nullptr, wideAside) && !BehindLockedDoor(a, nullptr, beforeWall));
     a.doorsOpen = 1;   // a door that is not locked holds nobody back
     static const ds2arena::Door inner[] = {{{1, 2, 3, 4}, {0, 0, 0}, false, "test", {1.0f, 0.0f}, -1}};
     a.doors = inner;
@@ -269,6 +272,17 @@ void BehindDoors() {
     // no spot of any arena lies behind one of its locked doors
     for (unsigned i = 0; i < kArenaCount; ++i)
         for (unsigned k = 0; k < kArenas[i].spotCount; ++k) assert(!BehindLockedDoor(kArenas[i], PointsFor(kArenas[i].name), kArenas[i].spots[k]));
+    // nor any place the recording walked, apart from standing in a doorway (ch09 sample 78)
+    for (unsigned i = 0; i < kArenaCount; ++i)
+        for (unsigned k = 0; k < kArenas[i].walkCount; ++k) {
+            const float* w = kArenas[i].walk[k];
+            bool doorway = false;
+            for (unsigned d = 0; d < kArenas[i].doorCount; ++d) {
+                const float dx = w[0] - kArenas[i].doors[d].pos[0], dz = w[2] - kArenas[i].doors[d].pos[2];
+                doorway = doorway || dx * dx + dz * dz < 2.25f;
+            }
+            assert(doorway || !BehindLockedDoor(kArenas[i], PointsFor(kArenas[i].name), w));
+        }
 }
 
 // The spawn spots: who stands on one, and the free one nearest to a place.

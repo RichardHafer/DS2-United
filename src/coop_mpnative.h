@@ -31,6 +31,25 @@ struct Packet { uint32_t magic; uint8_t version, kind, count, round; uint32_t to
 static_assert(sizeof(Entry) == 32, "roster entry size");
 static_assert(sizeof(Packet) == 272, "roster packet size");
 
+inline bool ValidPacket(const Packet& p, uint32_t token, unsigned machine, bool hostEndpoint, bool hosting) {
+    if (p.magic != kMagic || p.version != kVersion || !token || p.token != token || machine >= kMaxPlayers ||
+        !p.count || p.count > kMaxPlayers || p.round < 1 || p.round > 2) return false;
+    if (p.kind == kOwn) {
+        if (!hosting || machine == 0 || p.count != 1 || p.entries[0].machine != machine) return false;
+    } else if (p.kind == kRoster) {
+        if (hosting || !hostEndpoint || machine != 0) return false;
+    } else return false;
+    unsigned machines = 0;
+    for (unsigned i = 0; i < p.count; ++i) {
+        const Entry& e = p.entries[i];
+        if (e.machine >= kMaxPlayers || e.team > kNoTeam || !std::memchr(e.name, 0, sizeof(e.name))) return false;
+        const unsigned bit = 1u << e.machine;
+        if (machines & bit) return false;
+        machines |= bit;
+    }
+    return p.kind != kRoster || (machines & 1u) != 0;
+}
+
 // Round 2 plays with the sides swapped; the roster keeps the round 1 split.
 inline uint8_t EffectiveTeam(uint8_t team, uint8_t round) {
     if (team > kNecro) return kNoTeam;

@@ -91,4 +91,16 @@ inline bool Step(Dead& d, int survival, const Others& others, bool waveCleared, 
 // down, nobody comes back on a timer.
 inline bool TeamDown(Life local, const Others& others) { return local == Waiting && !others.up; }
 
+// Objective items at a death. A Player has inventories at +0xBD0 + index * 0x34; a KeyItem
+// lives in index 3 (its ctor sets +0x308 = 3). DropItemsOnDeath only takes items with
+// +0x314 bit 4, which the KeyItem ctor sets only in a real MP game, so on our visits the
+// bit is missing and the item is dropped regardless.
+constexpr uint32_t kInventoryBase = 0xBD0, kInventoryStride = 0x34, kInventoryCount = 4;
+inline uint32_t InventoryOffset(uint32_t index) { return index < kInventoryCount ? kInventoryBase + index * kInventoryStride : 0; }
+inline bool DropAtDeath(bool keyItem, uint32_t itemFlags314, bool nativeDropsIt) {
+    if (!keyItem) return false;
+    // with bit 4 the game's own DropItemsOnDeath takes it, once 0x20 is not swallowed
+    return !(nativeDropsIt && (itemFlags314 & 0x10));
+}
+
 }  // namespace coop_respawn

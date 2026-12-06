@@ -332,7 +332,7 @@ void Place(Active& a, DWORD now) {
         for (unsigned c = 0; c < outChannels && c < 2; ++c) matrix[c] = 0.707f;
     }
     a.voice->SetOutputMatrix(master, 1, outChannels, matrix);
-    a.voice->SetVolume(a.gain * (followGameVolume ? (a.sfx ? gameVolumes.sfx : gameVolumes.voice) : 1.0f));
+    a.voice->SetVolume(a.gain * static_cast<float>(volumePercent) / 100.0f * (followGameVolume ? (a.sfx ? gameVolumes.sfx : gameVolumes.voice) : 1.0f));
     XAUDIO2_FILTER_PARAMETERS filter{LowPassFilter, a.cutoff, 1.0f};
     a.voice->SetFilterParameters(&filter);
 }
@@ -558,10 +558,11 @@ void ReadGameVolumes(DWORD now) {
         return;
     }
     InterlockedIncrement(&settingsReads);
-    if (v.voice != gameVolumes.voice || v.sfx != gameVolumes.sfx || v.found != gameVolumes.found)
+    if (v.voice != gameVolumes.voice || v.sfx != gameVolumes.sfx || v.music != gameVolumes.music || v.found != gameVolumes.found)
         gate::Event("voices: the game's sliders voice=%.2f sfx=%.2f music=%.2f (settings.txt)", v.voice, v.sfx, v.music);
     gameVolumes = v;
 }
+// The master only carries the focus fade: [Voices] Volume is applied per line, so emote music is not tied to it.
 void ApplyMaster(DWORD now) {
     if (!master) return;
     const unsigned dt = focusAt ? static_cast<unsigned>(std::min<DWORD>(now - focusAt, 200)) : 0u;
@@ -569,7 +570,7 @@ void ApplyMaster(DWORD now) {
     const bool focused = !muteUnfocused || necro::GameWindowFocused();
     if (!focused) InterlockedIncrement(&unfocusedTicks);
     focusGain = coop_voices::FocusStep(focusGain, focused, dt, 150);
-    const float want = static_cast<float>(volumePercent) / 100.0f * focusGain;
+    const float want = focusGain;
     if (std::fabs(want - masterNow) < 0.001f) return;
     masterNow = want;
     master->SetVolume(want);
@@ -578,10 +579,14 @@ void ApplyMaster(DWORD now) {
 // --- the game thread ---
 void Situations(DWORD now);   // below
 void Tick(DWORD now) {
+    // the device also serves the emote music, with or without voice packs
+    if (engine) {
+        ReadGameVolumes(now);
+        ApplyMaster(now);
+        if (inLevel) Pause(now);
+    }
     if (!installed) return;
     Send(now);
-    ReadGameVolumes(now);
-    ApplyMaster(now);
     if (!inLevel) {
         if (!active.empty()) StopAll();
         AcquireSRWLockExclusive(&askLock);
@@ -589,7 +594,6 @@ void Tick(DWORD now) {
         ReleaseSRWLockExclusive(&askLock);
         return;
     }
-    Pause(now);
     Situations(now);
     std::vector<Ask> due;
     AcquireSRWLockExclusive(&askLock);
@@ -1159,13 +1163,19 @@ bool OpenDevice(FILE* log) {
     outChannels = d.InputChannels ? d.InputChannels : 2;
     if (outChannels > XAUDIO2_MAX_AUDIO_CHANNELS) outChannels = XAUDIO2_MAX_AUDIO_CHANNELS;
     master->GetChannelMask(&channelMask);
-    master->SetVolume(volumePercent / 100.0f);
+    master->SetVolume(1.0f);
     if (!init || !calc || FAILED(init(channelMask ? channelMask : SPEAKER_STEREO, X3DAUDIO_SPEED_OF_SOUND, x3d))) {
         calc = nullptr;
         std::fprintf(log, "voices: X3DAudio missing: voices play without direction\n");
     }
     std::fprintf(log, "voices: XAudio2 ready, %u output channels (mask %08lX, %lu Hz), 3D %s\n", outChannels, channelMask, d.InputSampleRate, calc ? "on" : "OFF");
     return true;
+}
+// For the emote music: opens the device when the voices did not (no packs, or [Voices] Enabled=0).
+bool EnsureDevice(FILE* log) {
+    if (engine && master) return true;
+    if (dll) return false;   // tried and failed already
+    return OpenDevice(log);
 }
 void Install(FILE* log, const std::string& ini) {
     enabled = GetPrivateProfileIntA("Voices", "Enabled", 1, ini.c_str()) != 0;

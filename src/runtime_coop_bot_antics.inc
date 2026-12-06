@@ -8,6 +8,9 @@
 bool anticsEnabled = true;
 volatile LONG anticLines = 0, ownKills = 0, anticLineRays = 0, anticLinesClear = 0, anticDirectFrames = 0;
 bool AnticLog() { return InterlockedIncrement(&anticLines) <= 300; }
+// Set by runtime_coop_emotes.inc: a bot that joined an emote does no antic meanwhile.
+const char* (*emoteBusy)(unsigned index) = nullptr;
+bool (*emoteWalk)(unsigned index, coop_bot::Vec3& to) = nullptr;
 
 // The target died: its health component names the last attacker (entity + 0x10).
 void NoteKill(const coop_bot::Enemy& e, DWORD now) {
@@ -25,6 +28,8 @@ void NoteKill(const coop_bot::Enemy& e, DWORD now) {
 // What the runtime has the bot in that rules an antic out (nullptr: nothing).
 const char* AnticBusy(DWORD now) {
     if (holdActive) return "restart hold";
+    if (emoteBusy)
+        if (const char* why = emoteBusy(u->index)) return why;
     if (u->sceneSince || u->hiddenBody || cutscene::SequenceRunningNow()) return "scene";
     if (u->flying || u->zeroG || leaderFlying || leaderZeroG) return "zero-G";
     if (u->kioskVisit != KioskStep::None) return "kiosk";

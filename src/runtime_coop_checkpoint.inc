@@ -184,6 +184,7 @@ void RestartBookkeeping() {
     InterlockedExchange(&pendingPeerDeath, 0);
     restartBookkeepingAt = Stamp(GetTickCount());
     respawn::OnRestart();   // a death waiting for its respawn belongs to the old world
+    downed::OnRestart();    // downed bodies, their input holds and downs belong to the old world
     gate::ResetApprovals();
     gate::OnRestart("a checkpoint restart");
     necro::OnRestart();   // a necromorph player hands slot 0 back to Isaac before the world is rebuilt

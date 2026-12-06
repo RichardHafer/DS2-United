@@ -10,11 +10,11 @@
 #include <cstdlib>
 
 namespace coop_bot_progress {
-constexpr int kGuns = 10;
+constexpr int kGuns = 11;   // bot::kGunCatalogue, the Rivet Gun last
 constexpr int kCutter = 0, kPulseRifle = 1;
 constexpr int kSteps = 4;   // progression: cheaper gun, suit, expensive gun, fourth gun; loadout: pulse rifle, suit, extra gun
 constexpr int kSuitStep = 1;
-constexpr int kMaxSuits = 32;
+constexpr int kMaxSuits = 64;   // DS2 suits plus the DS1 ones (coop_ds1suits.h)
 constexpr uint32_t kAllGuns = (1u << kGuns) - 1u;
 
 enum class Kind : uint8_t { Off, Story, Loadout, Waves, Clock };
@@ -129,7 +129,22 @@ inline GunPlan PlanProgression(Rng& rng, const Tiers& t, const int* fav, int fav
     p.gun[2] = Pick(rng, all & ~used, fav, favCount, taken[2]);
     return p;
 }
-// The Pulse Rifle as for every player, plus one more of any gun.
+// Mercenaries and Objective (28.11.): its favourite guns at once, in their order, the rest
+// of the three filled at random; the plasma cutter never, it is the base gun anyway.
+inline GunPlan PlanFavorites(Rng& rng, const int* fav, int favCount, uint32_t taken) {
+    GunPlan p;
+    uint32_t used = 1u << kCutter;
+    int n = 0;
+    for (int k = 0; k < favCount && n < 3; ++k)
+        if (fav[k] >= 0 && fav[k] < kGuns && !((used >> fav[k]) & 1u)) { p.gun[n++] = fav[k]; used |= 1u << fav[k]; }
+    for (; n < 3; ++n) {
+        p.gun[n] = Pick(rng, kAllGuns & ~used, nullptr, 0, taken);
+        if (p.gun[n] < 0) break;
+        used |= 1u << p.gun[n];
+    }
+    return p;
+}
+// Versus: the Pulse Rifle as for every player, plus one more of any gun.
 inline GunPlan PlanLoadout(Rng& rng, const int* fav, int favCount, uint32_t taken) {
     GunPlan p;
     p.gun[0] = kPulseRifle;
@@ -157,7 +172,7 @@ inline void DueTimes(const float* start, const int* slots, float unit, float* ou
 
 // Suits in the order a bot tries them: its favourites, then the rest shuffled;
 // suits a teammate already picked go behind, the patient suit never. Returns the count.
-inline int SuitOrder(Rng& rng, int kinds, const int* fav, int favCount, int patient, uint32_t mates, int* out, int cap) {
+inline int SuitOrder(Rng& rng, int kinds, const int* fav, int favCount, int patient, uint64_t mates, int* out, int cap) {
     if (kinds > kMaxSuits) kinds = kMaxSuits;
     int rest[kMaxSuits];
     int restCount = 0;

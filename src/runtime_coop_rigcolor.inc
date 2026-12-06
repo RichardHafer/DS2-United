@@ -138,8 +138,48 @@ void ShiftBlocks5(uint8_t* data, uint32_t size, const std::vector<uint16_t>& lut
     }
 }
 
+// [Shop] Icons: the supply terminal shows the game's own item icons. global_assets uploads them at
+// the start; each is told by its size, the CRC32 of its first 256 bytes and the TexMod hash of
+// its top level (generated_shop_icons.h), and that level is copied for the overlay. The upload
+// itself goes on untouched, and no image ships with the mod.
+namespace shopicons {
+bool wanted = false;
+SRWLOCK lock = SRWLOCK_INIT;
+std::vector<uint8_t> level0[ds2icons::kIconCount];
+volatile LONG ready[ds2icons::kIconCount]{};
+volatile LONG captured = 0, candidates = 0, missed = 0;
+void Capture(int size, const uint8_t* data) {
+    uint32_t prefix = 0, level = 0, hash = 0;
+    bool prefixDone = false;
+    for (unsigned i = 0; i < ds2icons::kIconCount; ++i) {
+        const ds2icons::Icon& icon = ds2icons::kIcons[i];
+        if (static_cast<uint32_t>(size) != icon.total || InterlockedCompareExchange(&ready[i], 0, 0)) continue;
+        if (!prefixDone) {
+            prefixDone = true;
+            InterlockedIncrement(&candidates);
+            if (!TexModHash(data, 256, prefix)) return;
+            prefix = ~prefix;
+        }
+        if (prefix != icon.prefix) continue;
+        if (level != icon.level0) {
+            if (!TexModHash(data, icon.level0, hash)) return;
+            level = icon.level0;
+        }
+        if (hash != icon.hash) continue;
+        std::vector<uint8_t> copy(icon.level0);
+        if (!CopyIn(copy.data(), data, icon.level0)) return;
+        AcquireSRWLockExclusive(&lock);
+        level0[i].swap(copy);
+        ReleaseSRWLockExclusive(&lock);
+        InterlockedExchange(&ready[i], 1);
+        InterlockedIncrement(&captured);
+    }
+}
+}  // namespace shopicons
+
 int __cdecl OnUpload(int texture, int size, const uint8_t* data, int flag) {
     InterlockedIncrement(&uploads);
+    if (shopicons::wanted && data && size > 0) shopicons::Capture(size, data);
     if (data && size > 0) {
         uint32_t hashed[2] = {0, 0}, hashes[2] = {0, 0};
         for (size_t i = 0; i < kTargetCount; ++i) {
@@ -203,8 +243,9 @@ void EarlyInstall(FILE* log, const std::string& ini) {
     rigChoice = Pick(rig);
     visorChoice = Pick(visor);
     bloodChoice = Pick(blood);
-    if (!rigChoice && !visorChoice && !bloodChoice) {
-        std::fprintf(log, "rig/visor colours: stock (RigColor=%s VisorColor=%s BloodColor=%s)\n", rig, visor, blood);
+    shopicons::wanted = GetPrivateProfileIntA("Shop", "Icons", 1, ini.c_str()) != 0;
+    if (!rigChoice && !visorChoice && !bloodChoice && !shopicons::wanted) {
+        std::fprintf(log, "rig/visor colours: stock (RigColor=%s VisorColor=%s BloodColor=%s), terminal icons off\n", rig, visor, blood);
         return;
     }
     BuildCrc();
@@ -213,12 +254,21 @@ void EarlyInstall(FILE* log, const std::string& ini) {
     if (bloodChoice) bloodLut = BuildLut(*bloodChoice);
     installed = hook_site::Install(log, "rig/visor colours TX_ReplaceTextureContents", base + kUploadRva, kUploadBytes, sizeof(kUploadBytes),
                                    reinterpret_cast<void*>(OnUpload), uploadHook);
-    std::fprintf(log, "rig/visor colours %s: RIG %s, visor %s, blood textures %s (%u listed)\n", installed ? "on" : "NOT installed",
+    std::fprintf(log, "rig/visor colours %s: RIG %s, visor %s, blood textures %s (%u listed); terminal icons %s (%u known)\n", installed ? "on" : "NOT installed",
                  rigChoice ? rigChoice->name : "stock", visorChoice ? visorChoice->name : "stock", bloodChoice ? bloodChoice->name : "stock",
-                 ds2fx::kBloodTextureCount);
+                 ds2fx::kBloodTextureCount, shopicons::wanted ? "wanted" : "off", ds2icons::kIconCount);
+    if (!installed) shopicons::wanted = false;
 }
 void WriteDiagnostics(FILE* log) {
     if (!installed) return;
+    static LONG iconsLast = -1;
+    if (shopicons::wanted && shopicons::captured != iconsLast) {
+        iconsLast = shopicons::captured;
+        std::fprintf(log, "terminal icons captured %ld of %u (upload candidates %ld)", shopicons::captured, ds2icons::kIconCount, shopicons::candidates);
+        for (unsigned i = 0; i < ds2icons::kIconCount; ++i)
+            if (!InterlockedCompareExchange(&shopicons::ready[i], 0, 0)) std::fprintf(log, " -%s", ds2icons::kIcons[i].name);
+        std::fprintf(log, "\n");
+    }
     static LONG last = -1;
     LONG sum = faults * 7 + bloodHashes * 3;
     for (size_t i = 0; i < kTargetCount; ++i) sum += recoloured[i] * static_cast<LONG>(i + 1);

@@ -103,7 +103,7 @@ uint32_t GrabObject(uint32_t& flags) {
         uint32_t vtable = 0, next = 0;
         if (Read(node, &vtable, 4) && vtable == base + 0x1773150) {
             flags = 0;
-            Read(node - 0x58 + 0x10, &flags, 1);
+            Read(node - 0x58 + 0x68, &flags, 1);
             return node - 0x58;
         }
         if (!Read(node + 4, &next, 4) || next == node) break;

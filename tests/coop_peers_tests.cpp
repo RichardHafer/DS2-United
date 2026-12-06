@@ -133,7 +133,49 @@ void RestartRequestsInOrder() {
 }  // namespace
 
 int main() {
+    {
+        Table table;
+        auto* host = table.Configure(1, 100, 1);
+        auto* client = table.Configure(2, 100, 1);
+        assert(host && client && table.BindMachine(*host, 0, 1));
+        assert(table.BindMachine(*client, 2, 1));
+        table.Identify(*host, 41, 0);
+        table.Identify(*client, 42, 2);
+        assert(table.CanClaimMachine(*client, 2, 1));
+        assert(!table.CanClaimMachine(*client, 0, 1));
+        assert(!table.CanClaimMachine(*client, 1, 1));
+        assert(!table.CanClaimMachine(*client, 3, 1));
+        assert(!table.CanClaimMachine(*client, 256, 1));
+        assert(!table.CanIdentify(*client, 41));
+        table.Identify(*client, 43, 3);
+        assert(client->token == 42 && client->machine == 2);
+        table.Identify(*client, 41, 0);
+        assert(host->token == 41 && client->token == 42 && client->machine == 2);
+        assert(!table.AcceptRelayed(42, 3, 2));
+        auto* stranger = table.Accept(3, 100, 1, true);
+        assert(stranger && !table.CanClaimMachine(*stranger, 2, 1));
+        assert(!table.BindMachine(*stranger, 0, 1));
+        auto* relay = table.AcceptRelayed(44, 4, 2);
+        assert(relay && table.BindMachine(*stranger, 4, 1));
+        table.Identify(*stranger, 44, 4);
+        assert(table.FindByToken(44) == stranger && !relay->used);
+    }
     HandshakeAdmission();
+    {
+        coop_peers::Table table;
+        auto* peer = table.Configure(12, 34, 1);
+        assert(peer && !table.AdmittedEndpoint(12, 34, 0));
+        assert(table.BindMachine(*peer, 1, 0));
+        assert(table.AdmittedEndpoint(12, 34, 0));
+        assert(!table.AdmittedEndpoint(12, 35, 0));
+        assert(!table.AdmittedEndpoint(13, 34, 0));
+        assert(!table.AdmittedEndpoint(12, 34, 1));
+        peer->configured = 0;
+        assert(!table.AdmittedEndpoint(12, 34, 0));
+        peer->configured = 1;
+        peer->relayed = 1;
+        assert(!table.AdmittedEndpoint(12, 34, 0));
+    }
     RestartRequestsInOrder();
     FourLocalPlayers();
     ConfiguredRefusesStrangers();

@@ -13,7 +13,7 @@ void Check(bool condition, const char* what) {
     }
 }
 // The supply terminal's default prices, in bot::kGunCatalogue order.
-const uint32_t kPrices[kGuns] = {1000, 2500, 2500, 3000, 2000, 2500, 2500, 3000, 4000, 4000};
+const uint32_t kPrices[kGuns] = {1000, 2500, 2500, 3000, 2000, 2500, 2500, 3000, 4000, 4000, 2000};   // the Rivet Gun: no terminal price, its catalogue one
 constexpr uint32_t kNoCutter = kAllGuns & ~(1u << kCutter);
 
 void Lists() {
@@ -37,10 +37,10 @@ void Waves() {
 void TiersFromPrices() {
     const Tiers t = SplitTiers(kPrices, kNoCutter);
     Check(t.median == 2500, "median of the terminal prices");
-    Check(t.cheap == ((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6)), "cheaper: pulse, line, ripper, detonator, flamethrower");
+    Check(t.cheap == ((1u << 1) | (1u << 2) | (1u << 4) | (1u << 5) | (1u << 6) | (1u << 10)), "cheaper: pulse, line, ripper, detonator, flamethrower, rivet");
     Check(t.expensive == ((1u << 3) | (1u << 7) | (1u << 8) | (1u << 9)), "expensive: javelin, seeker, force, contact");
     Check(!(t.cheap & t.expensive), "no gun in both tiers");
-    const uint32_t same[kGuns] = {5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
+    const uint32_t same[kGuns] = {5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5};
     const Tiers u = SplitTiers(same, kNoCutter);
     Check(u.cheap == kNoCutter && u.expensive == kNoCutter, "one price: both tiers hold every gun");
 }
@@ -144,6 +144,25 @@ void Suits() {
 }
 }  // namespace
 
+// Mercenaries and Objective: the favourites first, in their order, then random; never the cutter, no gun twice.
+void FavoritesFirst() {
+    const int fav[2] = {7, 3};
+    for (uint32_t seed = 1; seed < 300; ++seed) {
+        Rng rng(Mix(seed));
+        const GunPlan p = PlanFavorites(rng, fav, 2, 0);
+        Check(p.gun[0] == 7 && p.gun[1] == 3, "the two favourites come first, in order");
+        Check(p.gun[2] >= 0 && p.gun[2] != 7 && p.gun[2] != 3 && p.gun[2] != kCutter, "the third is another gun, not the cutter");
+    }
+    const int cutterFirst[3] = {kCutter, 5, 5};
+    Rng rng(Mix(9));
+    const GunPlan q = PlanFavorites(rng, cutterFirst, 3, 0);
+    Check(q.gun[0] == 5 && q.gun[1] >= 0 && q.gun[1] != 5 && q.gun[2] >= 0 && q.gun[2] != q.gun[1] && q.gun[1] != kCutter && q.gun[2] != kCutter,
+          "a cutter or repeated favourite is skipped, the rest filled");
+    Rng none(Mix(11));
+    const GunPlan r = PlanFavorites(none, nullptr, 0, 0);
+    Check(r.gun[0] >= 0 && r.gun[1] >= 0 && r.gun[2] >= 0, "no favourites: three random guns");
+}
+
 int main() {
     Lists();
     Waves();
@@ -152,6 +171,7 @@ int main() {
     SameSeedSamePlan();
     FavouritesWeighMore();
     LoadoutIsPulsePlusOne();
+    FavoritesFirst();
     Stagger();
     Suits();
     if (failures) {

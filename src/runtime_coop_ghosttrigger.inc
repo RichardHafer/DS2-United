@@ -189,7 +189,7 @@ bool PartnersInLift(DWORD now, char* who, size_t whoSize) {
     for (unsigned b = 0; b < kMaxBots; ++b) {
         const uint32_t bot = botEntities[b];
         float botPos[3]{};
-        if (bot && !botHolding[b] && count < std::size(players) && Read(bot + placement::kPlayerPosition, botPos, 12))
+        if (bot && !botHolding[b] && !botDown[b] && count < std::size(players) && Read(bot + placement::kPlayerPosition, botPos, 12))
             players[count++] = Where{{botPos[0], botPos[1], botPos[2]}, 0xFFu, false};
     }
     if (count + missing < 2) { std::snprintf(who, whoSize, "nobody else to wait for"); return true; }

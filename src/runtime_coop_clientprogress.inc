@@ -13,7 +13,7 @@
 // Credits and power nodes only ever rise, guns and items missing are given, bench nodes are
 // filled (the trees are this machine's own), the suit is put on.
 #include <cerrno>
-namespace mpnative { extern std::string profilePath; }   // runtime_coop_mpnative.inc: DS2Profile.ini
+namespace mpnative { extern std::string profilePath; bool WriteProfileValue(const char* section, const char* key, const char* value); }
 namespace clientprog {
 bool enabled = true;   // [Coop] ClientProgress
 std::string folder;
@@ -47,8 +47,8 @@ uint64_t OwnHostId() {
         id = (static_cast<uint64_t>(counter.QuadPart) * 0x9E3779B97F4A7C15ull) ^ (static_cast<uint64_t>(GetTickCount()) << 32) ^ GetCurrentProcessId();
         if (!id) id = 1;
         std::snprintf(text, sizeof(text), "%08X%08X", static_cast<unsigned>(id >> 32), static_cast<unsigned>(id));
-        WritePrivateProfileStringA("Coop", "HostId", text, mpnative::profilePath.c_str());
-        Event("client progress: this machine's host id %s (DS2Profile.ini [Coop] HostId)", text);
+        const bool stored = mpnative::WriteProfileValue("Coop", "HostId", text);
+        Event("client progress: this machine's host id %s (%s)", text, stored ? "saved to DS2Profile.ini" : "not yet saved; profile retry pending");
     }
     ownHostId = id;
     return id;

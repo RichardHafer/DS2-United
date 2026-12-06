@@ -50,8 +50,25 @@ void NoteBlocked(int bot, uint32_t controller, uint32_t event, bool pressed, uin
                     event == kWheelUp ? "wheel up" : event == kWheelDown ? "wheel down" : "PC key", controller & 0xFF, bot + 1,
                     static_cast<unsigned>(caller));
 }
+// The two PC-only key events (0x00439610 and 0x00439A06 push them, the first with use_medpack).
+// Asked on the human's pad: how often, and whether the answer was yes while bots acted.
+const uint32_t kPcKeys[2] = {0x5B66827Bu, 0x9F4F1847u};
+volatile LONG humanPcAsks[2]{}, humanPcYes[2]{}, humanPcYesBusy[2]{}, humanPcLines = 0;
+void NoteHumanPcAsk(uint32_t controller, uint32_t event, bool result, bool pressed, uintptr_t caller) {
+    const int k = event == kPcKeys[0] ? 0 : event == kPcKeys[1] ? 1 : -1;
+    if (k < 0 || BotPad(controller) >= 0) return;
+    InterlockedIncrement(&humanPcAsks[k]);
+    if (!result) return;
+    char bots[96];
+    const bool busy = BotPresses(bots, sizeof(bots));
+    InterlockedIncrement(&humanPcYes[k]);
+    if (busy) InterlockedIncrement(&humanPcYesBusy[k]);
+    if (pressed && InterlockedIncrement(&humanPcLines) <= 40)
+        gate::Event("input: PC key %08X pressed on pad %u (asked by %08X; bots %s)", event, controller & 0xFF, static_cast<unsigned>(caller), bots);
+}
 bool __fastcall OnEventActive(void* manager, void*, uint32_t controller, uint32_t event) {
     const bool result = activeHook.thiscall<bool>(manager, controller, event);
+    NoteHumanPcAsk(controller, event, result, false, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     if (!result) return false;
     const int bot = BotPad(controller);
     if (bot < 0) return true;
@@ -63,6 +80,7 @@ bool __fastcall OnEventActive(void* manager, void*, uint32_t controller, uint32_
 }
 bool __fastcall OnEventPressed(void* manager, void*, uint32_t controller, uint32_t event) {
     const bool result = pressedHook.thiscall<bool>(manager, controller, event);
+    NoteHumanPcAsk(controller, event, result, true, reinterpret_cast<uintptr_t>(_ReturnAddress()));
     if (!result) return false;
     const int bot = BotPad(controller);
     if (bot < 0) return true;

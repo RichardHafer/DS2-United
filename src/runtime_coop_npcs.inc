@@ -107,35 +107,37 @@ void Flush(FILE* log) {
     for (unsigned i = 0; i < count; ++i) std::fprintf(log, "%s\n", pending[i]);
 }
 
-// Grab trace. The coordinator is not created per grab: it is built once per
-// player from the PlayerSettings and then carries the pairing in its fields,
-// so a grab is a field update on an object that already exists on both
-// machines. Its constructor (0x01092440) fills +0x78 and +0x80 with the
-// sentinel 0xFE16702F and zeroes +0x68..+0xC4. Both sides log every change of
-// that block, with whether the object is local (a proxy registered here) or an
-// incoming ghost, so one grab says where the chain stops: unchanged fields on
-// the sender mean the grab does not reach the coordinator at all, changed on
-// the sender and unchanged on the receiver mean the update is not transmitted.
+// Each grab creates a coordinator on the victim's machine. Keep its stage,
+// actor identities and resolution state until a full scan sees it gone.
+#include "coop_pair_watch.h"
 constexpr uint32_t kCoordinatorSentinel = 0xFE16702Fu;
-struct CoordinatorWatch { uint32_t object, snapshot[8]; bool seen; };
-CoordinatorWatch coordinatorWatch[4]{};
+coop_pair_watch::Table coordinatorWatch;
 volatile LONG coordinatorChanges = 0;
+unsigned coordinatorTraceLines = 0;
+void PairTrace(const char* action, const coop_pair_watch::Entry& entry, bool ghost) {
+    if (coordinatorTraceLines >= 400) return;
+    std::lock_guard<std::mutex> guard(logMutex);
+    if (messageCount == std::size(messages)) { InterlockedIncrement(&logDropped); return; }
+    ++coordinatorTraceLines;
+    const uint32_t* s = entry.snapshot;
+    std::snprintf(messages[messageCount++], sizeof(messages[0]),
+        "coop_pair %s object=%08X ghost=%d flags=%02X stage=%u atk=%08X:%08X def=%08X:%08X ptrs=%08X/%08X wait=%02X",
+        action, entry.object, ghost ? 1 : 0, s[0] & 255, s[1], s[4], s[5], s[6], s[7], s[8], s[10], s[0] & 0x30);
+}
 void WatchCoordinator(uint32_t object, uint32_t proxy) {
-    uint32_t now[8]{};
-    if (!Read(object + 0x68, now, sizeof(now))) return;   // +0x68 .. +0x84
-    for (auto& w : coordinatorWatch) {
-        if (w.object && w.object != object) continue;
-        if (!w.object) { w.object = object; std::memcpy(w.snapshot, now, sizeof(now)); w.seen = true;
-            Record("coordinator_seen", object, proxy, now[4], now[6], 0); return; }
-        if (std::memcmp(w.snapshot, now, sizeof(now)) == 0) return;
-        std::memcpy(w.snapshot, now, sizeof(now));
-        InterlockedIncrement(&coordinatorChanges);
-        // A partner's copy has a proxy too; its ghost bit (proxy+0x30 & 2) tells them apart.
-        uint32_t proxyFlags = 0;
-        const bool ghost = proxy && Read(proxy + 0x30, &proxyFlags, 4) && (proxyFlags & 2);
-        Record(ghost ? "coordinator_changed_ghost" : "coordinator_changed_ours", object, now[0], now[4], now[6], 0);
-        return;
-    }
+    auto* entry = coordinatorWatch.Observe(object);
+    if (!entry) return;
+    uint32_t now[12]{};
+    if (!Read(object + 0x68, now, sizeof(now))) return;
+    if (entry->captured && std::memcmp(entry->snapshot, now, sizeof(now)) == 0) return;
+    const bool first = !entry->captured;
+    std::memcpy(entry->snapshot, now, sizeof(now));
+    entry->captured = true;
+    if (!first) InterlockedIncrement(&coordinatorChanges);
+    uint32_t proxyFlags = 0;
+    const bool ghost = proxy && Read(proxy + 0x30, &proxyFlags, 4) && (proxyFlags & 2);
+    entry->ghost = ghost;
+    PairTrace(first ? "seen" : "changed", *entry, ghost);
 }
 // PairedAttackCoordinator::OnReflectableAvailable (0x010E2A60, thiscall(const NetID*, uint32_t),
 // ret 8) clears the "waiting for the defender" bit (0x20 at +0x10) only when the arriving
@@ -374,7 +376,8 @@ void Scan() {
     InterlockedIncrement(&scanRuns);
     __try {
         uint32_t node = 0;
-        Read(base + 0x1C5B744, &node, 4);
+        if (!Read(base + 0x1C5B744, &node, 4)) return;
+        coordinatorWatch.Begin();
         unsigned additions = 0;
         for (unsigned count = 0; node && count < 4096 && additions < 8 && !faulted; ++count) {
             InterlockedIncrement(&nodesWalked);
@@ -386,6 +389,7 @@ void Scan() {
             if (next == node) break;
             node = next;
         }
+        coordinatorWatch.End(node == 0 && !faulted, [](const coop_pair_watch::Entry& entry) { PairTrace("gone", entry, entry.ghost); });
         if (client) HideGhostTwins();
     } __except (TickFilter(GetExceptionCode(), GetExceptionInformation())) {
         faulted = true; replicationReady = false; tickMode = 0;

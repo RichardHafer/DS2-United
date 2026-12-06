@@ -708,11 +708,23 @@ bool PreparePose(uint32_t component) {
 // consolidation crashed in the free list (0x013FC421/0x013FC442, nine crashes 19.10. to 05.11.;
 // dumps 23352 and 41996: the trashed block was a freed pose buffer, a dead skin's +0x120 still
 // pointed at it and the queue still named that skin).
-struct SkinOwner { uint32_t skin, player; };
+// Each entry also keeps the buffer the skin was bound to when last seen as the ghost's. Entries were never
+// removed, so a freed ghost skin's address could come back as another body's skin (a host bot's
+// new suit, the local Isaac's): its scale pass was then skipped for good and the bones of that
+// mesh part were never written (28.11.: a bot showed legs only, no upper body and no gun). A skin
+// whose pose names another buffer than the one remembered is not that ghost's any more; its entry
+// is dropped and the pass runs.
+struct SkinOwner { uint32_t skin, player, buffer; };
 SkinOwner skinOwners[64]{};
 SRWLOCK skinOwnersLock = SRWLOCK_INIT;
-volatile LONG skinScaleRuns = 0, skinScaleSkips = 0, skinOwnersFull = 0;
+volatile LONG skinScaleRuns = 0, skinScaleSkips = 0, skinOwnersFull = 0, skinOwnersReclaimed = 0;
+uint32_t skippedPoses[8]{};
+DWORD skippedPoseAt[8]{};
+volatile LONG skippedPoseNext = 0;
 void RememberSkin(uint32_t skin, uint32_t player) {
+    // what the skin is bound to; before its first bind the buffer it is about to get
+    uint32_t buffer = 0;
+    if (!Read(skin + 0x120, &buffer, 4) || !buffer) Read(player + 0x1E0, &buffer, 4);
     AcquireSRWLockExclusive(&skinOwnersLock);
     SkinOwner* slot = nullptr;
     for (auto& e : skinOwners) if (e.skin == skin) { slot = &e; break; }
@@ -720,26 +732,53 @@ void RememberSkin(uint32_t skin, uint32_t player) {
     if (!slot)
         for (auto& e : skinOwners)
             if (!Player(e.player) || !coop::IsGhostPlayer(e.player)) { slot = &e; break; }
-    if (slot) *slot = {skin, player};
+    if (slot) *slot = {skin, player, buffer};
     else InterlockedIncrement(&skinOwnersFull);
     ReleaseSRWLockExclusive(&skinOwnersLock);
 }
+void ForgetSkin(uint32_t skin) {
+    AcquireSRWLockExclusive(&skinOwnersLock);
+    for (auto& e : skinOwners) if (e.skin == skin) e = {};
+    ReleaseSRWLockExclusive(&skinOwnersLock);
+}
+// True when a scale pass of a skin whose pose is this buffer was skipped in the last ms milliseconds.
+bool PoseSkippedRecently(uint32_t buffer, DWORD ms) {
+    const DWORD now = GetTickCount();
+    for (unsigned i = 0; i < 8; ++i)
+        if (buffer && skippedPoses[i] == buffer && now - skippedPoseAt[i] < ms) return true;
+    return false;
+}
 // False when the skin belongs to a ghost whose buffer is gone or no longer the one the skin names.
-bool SkinPoseLive(uint32_t skin) {
-    uint32_t player = 0;
+bool SkinPoseLive(uint32_t skin, uint32_t& owner, uint32_t& pose, uint32_t& buffer) {
+    uint32_t remembered = 0;
+    owner = pose = buffer = 0;
     AcquireSRWLockShared(&skinOwnersLock);
-    for (const auto& e : skinOwners) if (e.skin == skin) { player = e.player; break; }
+    for (const auto& e : skinOwners) if (e.skin == skin) { owner = e.player; remembered = e.buffer; break; }
     ReleaseSRWLockShared(&skinOwnersLock);
-    if (!player) return true;
-    uint32_t pose = 0, buffer = 0;
+    if (!owner) return true;
     if (!Read(skin + 0x120, &pose, 4) || !pose) return false;
-    if (!Player(player) || Detached(player) || !Read(player + 0x1E0, &buffer, 4)) return false;
+    if (remembered && pose != remembered) {
+        ForgetSkin(skin);
+        const LONG n = InterlockedIncrement(&skinOwnersReclaimed);
+        if (n <= 8)
+            coop::gate::Event("coop_uniform skin %08X: remembered for ghost %08X (buffer %08X) but its pose is %08X now: another body's skin at that address, "
+                              "entry dropped and the scale pass runs (%ld so far)", skin, owner, remembered, pose, n);
+        owner = 0;
+        return true;
+    }
+    if (!Player(owner) || Detached(owner) || !Read(owner + 0x1E0, &buffer, 4)) return false;
     return pose == buffer;
 }
 void __cdecl OnSkinScale(uint32_t skin) {
-    if (!SkinPoseLive(skin)) {
+    uint32_t owner = 0, pose = 0, buffer = 0;
+    if (!SkinPoseLive(skin, owner, pose, buffer)) {
         const LONG n = InterlockedIncrement(&skinScaleSkips);
-        if (n <= 8) coop::gate::Event("coop_uniform skin %08X: scale pass skipped, its pose buffer belongs to a ghost that is gone, detached or redressed (%ld so far)", skin, n);
+        const LONG k = InterlockedIncrement(&skippedPoseNext);
+        skippedPoses[k & 7] = pose;
+        skippedPoseAt[k & 7] = GetTickCount();
+        if (n <= 8)
+            coop::gate::Event("coop_uniform skin %08X: scale pass skipped, its pose buffer belongs to a ghost that is gone, detached or redressed (ghost %08X%s, "
+                              "pose %08X, the ghost's buffer now %08X; %ld so far)", skin, owner, Player(owner) ? "" : " gone", pose, buffer, n);
         return;
     }
     InterlockedIncrement(&skinScaleRuns);
@@ -840,8 +879,10 @@ void WriteDiagnostics(FILE* log) {
         InterlockedCompareExchange(&preloadsUnregistered, 0, 0), InterlockedCompareExchange(&preloadFaults, 0, 0), preloadOk ? 1 : 0);
     std::fprintf(log, "coop_uniform hooks=%s armable=%d arm_attempts=%ld\n", installed ? "armed" : "not armed (solo)", armable ? 1 : 0,
         InterlockedCompareExchange(&armAttempts, 0, 0));
-    std::fprintf(log, "coop_uniform skin scale guard runs=%ld skipped=%ld owners_full=%ld (a skip is a write into a freed ghost pose buffer avoided)\n",
-                 InterlockedCompareExchange(&skinScaleRuns, 0, 0), InterlockedCompareExchange(&skinScaleSkips, 0, 0), InterlockedCompareExchange(&skinOwnersFull, 0, 0));
+    std::fprintf(log, "coop_uniform skin scale guard runs=%ld skipped=%ld owners_full=%ld reclaimed=%ld (a skip is a write into a freed ghost pose buffer avoided; "
+                      "reclaimed: the address came back as another body's skin)\n",
+                 InterlockedCompareExchange(&skinScaleRuns, 0, 0), InterlockedCompareExchange(&skinScaleSkips, 0, 0), InterlockedCompareExchange(&skinOwnersFull, 0, 0),
+                 InterlockedCompareExchange(&skinOwnersReclaimed, 0, 0));
     std::fprintf(log, "coop_uniform detached ghosts detaches=%ld animation_skips=%ld overflow=%ld reclaimed=%ld\n", InterlockedCompareExchange(&detaches, 0, 0),
         InterlockedCompareExchange(&detachedSkips, 0, 0), InterlockedCompareExchange(&detachedOverflow, 0, 0),
         InterlockedCompareExchange(&detachedReclaimed, 0, 0));
@@ -851,6 +892,7 @@ void WriteDiagnostics(FILE* log) {
 }
 bool Install(FILE* log, const std::string& ini) {
     coop::loadsync::suitState = JoinSuitState;
+    coop::bot::poseSkippedRecently = PoseSkippedRecently;
     const bool requested = GetPrivateProfileIntA("Coop", "MPUniformStreams", 0, ini.c_str()) != 0;
     std::fprintf(log, "coop_uniform config MPUniformStreams=%d\n", requested);
     {

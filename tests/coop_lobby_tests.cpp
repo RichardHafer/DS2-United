@@ -22,7 +22,12 @@ static void Packets() {
     bad.type = 0;
     assert(!Parse(&bad, sizeof(bad), q));
     // version 4 added the difficulty byte after the version 3 layout, version 5 the seed
-    assert(sizeof(Packet) == static_cast<size_t>(kVersion4Bytes) + 4 && p.difficulty == kNoDifficulty && p.seed == 0);
+    assert(sizeof(Packet) == static_cast<size_t>(kVersion5Bytes) + 12 && p.difficulty == kNoDifficulty && p.seed == 0);
+    assert(RefusalBytes(5) == 125 && p.versusCapabilities == 0);
+    assert(RefusalBytes(6) == 129);
+    bad = p;
+    bad.version = 5;
+    assert(!Parse(&bad, kVersion5Bytes, q) && OtherVersion(&bad, kVersion5Bytes) == 5);
     assert(RefusalBytes(4) == kVersion4Bytes);
     assert(OtherVersion(&p, sizeof(p)) == -1);
     bad = p;
@@ -45,6 +50,20 @@ static void HostTable() {
     assert(h.Admit(2, 100, 27017, 0) == 2);
     assert(h.Admit(1, 100, 27016, 50) == 1);   // the same joiner keeps its number
     assert(h.Count() == 2);
+    assert(h.VersusUnready(50) && h.VersusUnready(50)->machine == 1);
+    assert(h.NoteVersus(1, 100, coop_versus_ready::kRequired));
+    assert(!h.NoteVersus(1, 100, coop_versus_ready::kRequired));
+    assert(h.VersusUnready(50)->machine == 2);
+    assert(h.NoteVersus(2, 100, coop_versus_ready::kRequired));
+    assert(!h.VersusUnready(50));
+    assert(h.VersusUnready(2100));
+    assert(!h.NoteVersus(99, 100, coop_versus_ready::kRequired));
+    for (uint32_t bit = 1; bit <= coop_versus_ready::NativeStart; bit <<= 1) {
+        h.NoteVersus(1, 100, coop_versus_ready::kRequired & ~bit);
+        assert(h.VersusUnready(50)->machine == 1);
+    }
+    h.NoteVersus(1, 100, 0xFFFFFFFFu);
+    assert(!h.VersusUnready(50));
     h.Forget(1, 100);
     assert(h.Count() == 1 && h.Admit(3, 100, 27018, 60) == 1);   // the lowest free number again
     assert(h.Admit(4, 100, 27019, 70) == 3);
@@ -70,6 +89,15 @@ static void HostTable() {
     assert(again.Admit(20, 100, 27016, 0, kMaxMembers, 1u << 1) == 2);
     assert(again.Admit(21, 100, 27017, 0, kMaxMembers, 1u << 1 | 1u << 3) == 4);
     assert(again.Admit(22, 100, 27018, 0, 3, 1u << 1) == 0);   // the held partner takes a seat too
+    Host rollover;
+    rollover.Admit(1, 100, 27016, 0xFFFFFF00u);
+    rollover.NoteVersus(1, 100, coop_versus_ready::kRequired);
+    assert(!rollover.VersusUnready(0x100u));
+    assert(rollover.VersusUnready(0x1000u));
+    rollover.Forget(1, 100);
+    assert(!rollover.VersusUnready(0x1000u));
+    rollover.Admit(2, 100, 27016, 0x1000u);
+    assert(rollover.VersusUnready(0x1000u)); // a reused seat has no inherited readiness
     std::printf("host table ok\n");
 }
 
@@ -91,12 +119,30 @@ static void JoinerFlow() {
     launch.roster[0] = RosterEntry{0x0100007F, 27016, 1, 0};
     launch.roster[1] = RosterEntry{0x0100007F, 27017, 2, 0};
     launch.flags = ModeFlags(4);
+    launch.versusCapabilities = coop_versus_ready::kRequired;
+    launch.matchId = 123;
     launch.difficulty = 3;
     assert(j.hostDifficulty == -1);
     assert(j.OnPacket(launch, build, rnd) && j.map == 0 && j.state == Joiner::State::Launched && j.hostMode == 4 && j.hostDifficulty == 3);
     assert(ModeFlags(0) == 0x80 && ModeFromFlags(ModeFlags(0)) == 0 && ModeFromFlags(0) == -1 && ModeFlags(-1) == 0 && ModeFlags(200) == 0);
     assert(j.roster[0].gamePort == 27016 && j.roster[1].machine == 2 && j.roster[2].machine == 0);
     assert(!j.hasHostSeed);
+    assert(j.matchId == 123);
+    Joiner unidentified;
+    unidentified.Start();
+    Packet noMatch = launch;
+    noMatch.matchId = 0;
+    assert(!unidentified.OnPacket(noMatch, build, rnd) && unidentified.state == Joiner::State::Refused);
+    Joiner unready;
+    unready.Start();
+    Packet incomplete = launch;
+    incomplete.versusCapabilities &= ~coop_versus_ready::Rounds;
+    assert(!unready.OnPacket(incomplete, build, rnd) && unready.state == Joiner::State::Refused);
+    Joiner unsupported;
+    unsupported.Start();
+    incomplete = launch;
+    incomplete.map = ArenaCode(1);
+    assert(!unsupported.OnPacket(incomplete, build, rnd) && unsupported.state == Joiner::State::Refused);
     const uint32_t seeds[] = {0u, 69u, 0xFFFFFFFFu};
     for (uint32_t seed : seeds) {
         Joiner seeded;

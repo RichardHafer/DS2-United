@@ -290,13 +290,140 @@ int TextWidth(const char* text) { return coop_shop::Measure(font.metrics, text);
 // Colour marks inside a text: 1 starts a key, 3 a topic, 2 goes back to the line's colour.
 constexpr char kMarkKey = 1, kMarkEnd = 2, kMarkTopic = 3;
 constexpr uint32_t kKeyColor = 0xFFFFD27A, kTopicColor = 0xFF8FEAFF;
+// --- pad glyphs (coop_shop::kGlyph*) ---
+int glyphStyle = 1;   // 1 Xbox, 2 PlayStation; DrawView sets it from the view
+void Disc(float cx, float cy, float r, uint32_t color) {
+    constexpr int kSegments = 20;
+    for (int i = 0; i < kSegments; ++i) {
+        const float a0 = 6.2831853f * i / kSegments, a1 = 6.2831853f * (i + 1) / kSegments;
+        Tri(cx, cy, cx + std::cos(a0) * r, cy + std::sin(a0) * r, cx + std::cos(a1) * r, cy + std::sin(a1) * r, color);
+    }
+}
+void Ring(float cx, float cy, float r, float thick, uint32_t color) {
+    constexpr int kSegments = 20;
+    const float q = r - thick;
+    for (int i = 0; i < kSegments; ++i) {
+        const float a0 = 6.2831853f * i / kSegments, a1 = 6.2831853f * (i + 1) / kSegments;
+        const float c0 = std::cos(a0), s0 = std::sin(a0), c1 = std::cos(a1), s1 = std::sin(a1);
+        Tri(cx + c0 * r, cy + s0 * r, cx + c1 * r, cy + s1 * r, cx + c0 * q, cy + s0 * q, color);
+        Tri(cx + c1 * r, cy + s1 * r, cx + c1 * q, cy + s1 * q, cx + c0 * q, cy + s0 * q, color);
+    }
+}
+void Stroke(float x0, float y0, float x1, float y1, float thick, uint32_t color) {
+    const float dx = x1 - x0, dy = y1 - y0, len = std::sqrt(dx * dx + dy * dy);
+    if (len < 0.01f) return;
+    const float nx = -dy / len * thick * 0.5f, ny = dx / len * thick * 0.5f;
+    Tri(x0 + nx, y0 + ny, x1 + nx, y1 + ny, x0 - nx, y0 - ny, color);
+    Tri(x1 + nx, y1 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, color);
+}
+void Text(int x, int y, const char* text, uint32_t color);
+// A label centred on (cx, cy) in the overlay's font.
+void Label(float cx, float cy, const char* text, uint32_t color) {
+    Text(static_cast<int>(cx) - TextWidth(text) / 2, static_cast<int>(cy) - font.metrics.lineHeight / 2, text, color);
+}
+// One button, in the cell the text left for it (x, y the line's top left, w its advance).
+void DrawGlyph(int x, int y, int w, char code) {
+    const float lh = static_cast<float>(font.metrics.lineHeight);
+    const float cx = x + w * 0.5f, cy = y + lh * 0.5f, r = lh * 0.46f, t = lh < 20.0f ? 1.5f : lh / 12.0f;
+    const bool ps = glyphStyle == 2;
+    constexpr uint32_t kBody = 0xFF2B2F36, kEdge = 0xFF8A919C, kInk = 0xFFF2F2F2, kDark = 0xFF15171A;
+    using namespace coop_shop;
+    if (code == kGlyphA || code == kGlyphB || code == kGlyphX || code == kGlyphY) {
+        const int i = code - kGlyphA;
+        if (!ps) {
+            static const uint32_t kFill[4] = {0xFF4CAF50, 0xFFE0443C, 0xFF2F7FDB, 0xFFF2C21B};
+            static const char* const kName[4] = {"A", "B", "X", "Y"};
+            Disc(cx, cy, r, kFill[i]);
+            Label(cx, cy, kName[i], kDark);
+            return;
+        }
+        static const uint32_t kSign[4] = {0xFF8DB4F0, 0xFFF07A7A, 0xFFE59ACD, 0xFF5FD3AE};
+        Disc(cx, cy, r, kBody);
+        const float s = r * 0.48f;
+        if (i == 0) { Stroke(cx - s, cy - s, cx + s, cy + s, t * 1.4f, kSign[0]); Stroke(cx - s, cy + s, cx + s, cy - s, t * 1.4f, kSign[0]); }
+        else if (i == 1) Ring(cx, cy, s * 1.05f, t * 1.4f, kSign[1]);
+        else if (i == 2) {
+            Stroke(cx - s, cy - s, cx + s, cy - s, t * 1.4f, kSign[2]); Stroke(cx + s, cy - s, cx + s, cy + s, t * 1.4f, kSign[2]);
+            Stroke(cx + s, cy + s, cx - s, cy + s, t * 1.4f, kSign[2]); Stroke(cx - s, cy + s, cx - s, cy - s, t * 1.4f, kSign[2]);
+        } else {
+            const float ax = cx, ay = cy - s * 1.1f, bx = cx + s * 1.1f, by = cy + s * 0.8f, qx = cx - s * 1.1f;
+            Stroke(ax, ay, bx, by, t * 1.4f, kSign[3]); Stroke(bx, by, qx, by, t * 1.4f, kSign[3]); Stroke(qx, by, ax, ay, t * 1.4f, kSign[3]);
+        }
+        return;
+    }
+    if (code == kGlyphLb || code == kGlyphRb || code == kGlyphBack || code == kGlyphStart || code == kGlyphL3 || code == kGlyphR3) {
+        const float hw = w * 0.44f, hh = lh * 0.36f;
+        Quad(cx - hw, cy - hh, cx + hw, cy + hh, kEdge, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+        Quad(cx - hw + t, cy - hh + t, cx + hw - t, cy + hh - t, kBody, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+        const float s = hh * 0.55f;
+        if (code == kGlyphBack && !ps) {   // View: two overlapping windows
+            Stroke(cx - s * 1.2f, cy - s * 0.9f, cx + s * 0.4f, cy - s * 0.9f, t, kInk); Stroke(cx + s * 0.4f, cy - s * 0.9f, cx + s * 0.4f, cy + s * 0.3f, t, kInk);
+            Stroke(cx - s * 1.2f, cy - s * 0.9f, cx - s * 1.2f, cy + s * 0.3f, t, kInk); Stroke(cx - s * 1.2f, cy + s * 0.3f, cx + s * 0.4f, cy + s * 0.3f, t, kInk);
+            Stroke(cx - s * 0.4f, cy + s * 0.9f, cx + s * 1.2f, cy + s * 0.9f, t, kInk); Stroke(cx + s * 1.2f, cy - s * 0.3f, cx + s * 1.2f, cy + s * 0.9f, t, kInk);
+        } else if (code == kGlyphBack) {   // Create/Share: three short strokes
+            for (int k = -1; k <= 1; ++k) Stroke(cx + k * s * 0.8f, cy - s, cx + k * s * 0.8f, cy + s, t, kInk);
+        } else if (code == kGlyphStart) {   // Menu/Options: three lines
+            for (int k = -1; k <= 1; ++k) Stroke(cx - s * 1.2f, cy + k * s * 0.8f, cx + s * 1.2f, cy + k * s * 0.8f, t, kInk);
+        } else {
+            const char* name = code == kGlyphLb ? (ps ? "L1" : "LB") : code == kGlyphRb ? (ps ? "R1" : "RB") : code == kGlyphL3 ? (ps ? "L3" : "LS") : (ps ? "R3" : "RS");
+            Label(cx, cy, name, kInk);
+        }
+        return;
+    }
+    if (code == kGlyphDpad) {
+        const float a = r * 0.95f, b = r * 0.34f;
+        Quad(cx - a, cy - b, cx + a, cy + b, kEdge, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+        Quad(cx - b, cy - a, cx + b, cy + a, kEdge, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+        Quad(cx - a + t, cy - b + t, cx + a - t, cy + b - t, kBody, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+        Quad(cx - b + t, cy - a + t, cx + b - t, cy + a - t, kBody, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+        return;
+    }
+    // the left stick moved
+    Disc(cx, cy, r, kEdge);
+    Disc(cx, cy, r - t, kBody);
+    Label(cx, cy, "L", kInk);
+}
+// A keyboard key cap behind a label of `labelW` pixels starting at x (coop_shop::kCapOpen): a
+// raised dark key with a light rim, a lit top edge and a shadowed bottom edge.
+void DrawKeyCap(int x, int y, int labelW) {
+    const float lh = static_cast<float>(font.metrics.lineHeight);
+    const float pad = static_cast<float>(coop_shop::CapPad(font.metrics)), t = lh < 20.0f ? 1.0f : lh / 16.0f;
+    const float x0 = static_cast<float>(x) + 0.5f, x1 = static_cast<float>(x) + pad * 2.0f + labelW - 0.5f;
+    const float y0 = static_cast<float>(y) + lh * 0.02f, y1 = static_cast<float>(y) + lh * 0.98f;
+    constexpr uint32_t kRim = 0xFFB9C2CC, kShadow = 0xFF0D0F12, kBody = 0xFF2E333B, kTop = 0xFF4A515C;
+    Quad(x0, y0, x1, y1, kRim, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+    Quad(x0 + t, y1 - t * 3.0f, x1 - t, y1 - t, kShadow, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+    Quad(x0 + t, y0 + t, x1 - t, y1 - t * 3.0f, kBody, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+    Quad(x0 + t, y0 + t, x1 - t, y0 + t * 2.5f, kTop, font.whiteU, font.whiteV, font.whiteU, font.whiteV);
+}
 void Text(int x, int y, const char* text, uint32_t color) {
     const float tw = static_cast<float>(font.texW), th = static_cast<float>(font.texH);
     const uint32_t lineColor = color;
+    uint32_t beforeCap = color;
     for (; *text; ++text) {
         unsigned char c = static_cast<unsigned char>(*text);
         if (c == kMarkKey || c == kMarkTopic || c == kMarkEnd) {
             color = c == kMarkKey ? kKeyColor : c == kMarkTopic ? kTopicColor : lineColor;
+            continue;
+        }
+        if (c == static_cast<unsigned char>(coop_shop::kCapOpen)) {
+            int labelW = 0;
+            for (const char* q = text + 1; *q && *q != coop_shop::kCapClose; ++q) labelW += coop_shop::Advance(font.metrics, *q);
+            DrawKeyCap(x, y, labelW);
+            x += coop_shop::CapPad(font.metrics);
+            beforeCap = color;
+            color = 0xFFF2F2F2;
+            continue;
+        }
+        if (c == static_cast<unsigned char>(coop_shop::kCapClose)) {
+            x += coop_shop::CapPad(font.metrics) + coop_shop::CapGap(font.metrics);
+            color = beforeCap;
+            continue;
+        }
+        if (coop_shop::IsGlyph(static_cast<char>(c))) {
+            const int w = coop_shop::GlyphAdvance(font.metrics, static_cast<char>(c));
+            DrawGlyph(x, y, w, static_cast<char>(c));
+            x += w;
             continue;
         }
         if (c < 32 || c > 126) c = '?';
@@ -366,6 +493,66 @@ void SetPointer(bool on, int x, int y) {
     InterlockedExchange(&pointerOn, on ? 1 : 0);
 }
 
+// The supply terminal's item icons ([Shop] Icons) as textures of the overlay's device, made from
+// the top levels rigcolor::shopicons copied while the game uploaded them (DXT data as it is, no
+// decoding). A new device drops them; a texture that cannot be made is not asked for again.
+void* iconTextures[ds2icons::kIconCount]{};
+bool iconFailed[ds2icons::kIconCount]{};
+void* iconDevice = nullptr;
+volatile LONG iconTexturesMade = 0, iconTextureFailures = 0, iconFrames = 0;
+void* IconTexture(int i) {
+    if (i < 0 || i >= static_cast<int>(ds2icons::kIconCount) || !drawDevice) return nullptr;
+    if (iconDevice != drawDevice) {
+        for (unsigned k = 0; k < ds2icons::kIconCount; ++k) {
+            if (iconTextures[k]) VCall<ULONG>(iconTextures[k], kRelease);
+            iconTextures[k] = nullptr;
+            iconFailed[k] = false;
+        }
+        iconDevice = drawDevice;
+    }
+    if (iconTextures[i]) return iconTextures[i];
+    if (iconFailed[i] || !InterlockedCompareExchange(&rigcolor::shopicons::ready[i], 0, 0)) return nullptr;
+    const ds2icons::Icon& icon = ds2icons::kIcons[i];
+    const unsigned block = icon.dxt5 ? 16u : 8u, rowBytes = (icon.width / 4 ? icon.width / 4 : 1) * block, rows = icon.height / 4 ? icon.height / 4 : 1;
+    void* texture = nullptr;
+    // CreateTexture(w, h, levels 1, usage 0, D3DFMT_DXT5 or DXT1, D3DPOOL_MANAGED, &texture, nullptr)
+    const uint32_t format = icon.dxt5 ? 0x35545844u : 0x31545844u;
+    const HRESULT created = VCall<HRESULT>(drawDevice, kDevCreateTexture, static_cast<UINT>(icon.width), static_cast<UINT>(icon.height), 1u, 0ul, format, 1u,
+                                           &texture, static_cast<HANDLE*>(nullptr));
+    LockedRect locked{};
+    bool ok = created == 0 && texture && VCall<HRESULT>(texture, kTextureLockRect, 0u, &locked, static_cast<const RECT*>(nullptr), 0ul) == 0 && locked.bits;
+    if (ok) {
+        AcquireSRWLockShared(&rigcolor::shopicons::lock);
+        const std::vector<uint8_t>& src = rigcolor::shopicons::level0[i];
+        ok = src.size() >= static_cast<size_t>(rowBytes) * rows;
+        if (ok)
+            for (unsigned r = 0; r < rows; ++r)
+                std::memcpy(static_cast<unsigned char*>(locked.bits) + static_cast<size_t>(r) * locked.pitch, src.data() + static_cast<size_t>(r) * rowBytes, rowBytes);
+        ReleaseSRWLockShared(&rigcolor::shopicons::lock);
+        VCall<HRESULT>(texture, kTextureUnlockRect, 0u);
+    }
+    if (!ok) {
+        if (texture) VCall<ULONG>(texture, kRelease);
+        iconFailed[i] = true;
+        InterlockedIncrement(&iconTextureFailures);
+        Line("terminal icon %s: no texture (CreateTexture %08X)", icon.name, static_cast<unsigned>(created));
+        return nullptr;
+    }
+    iconTextures[i] = texture;
+    InterlockedIncrement(&iconTexturesMade);
+    return texture;
+}
+// True when it was drawn; the font texture is bound again afterwards.
+bool DrawIcon(int i, int x, int y, int size) {
+    void* texture = IconTexture(i);
+    if (!texture || size <= 0) return false;
+    Flush();
+    VCall<HRESULT>(drawDevice, kDevSetTexture, 0ul, texture);
+    Quad(static_cast<float>(x), static_cast<float>(y), static_cast<float>(x + size), static_cast<float>(y + size), 0xFFFFFFFFu, 0.0f, 0.0f, 1.0f, 1.0f);
+    Flush();
+    VCall<HRESULT>(drawDevice, kDevSetTexture, 0ul, font.texture);
+    return true;
+}
 void DrawView(int W, int H) {
     const int px = font.px;
     const coop_shop::Layout l = coop_shop::PanelLayout(W, H, px, font.metrics.lineHeight, view.rowCapacity);
@@ -430,6 +617,11 @@ void DrawView(int W, int H) {
     const int shown = view.rowCount < l.rows ? view.rowCount : l.rows;
     for (int i = 0; i < view.rowCount; ++i)
         if ((view.rows[i].style & coop_shop::kRowSelected) && i >= shown) first = i - shown + 1;
+    // with icons on, every row's label starts after the icon's square, so the names stay in one column
+    bool anyIcon = false;
+    for (int i = 0; i < view.rowCount; ++i) anyIcon = anyIcon || view.rows[i].icon >= 0;
+    const int iconSize = anyIcon && rigcolor::shopicons::wanted ? l.line - px / 8 : 0;
+    const int labelX = left + px / 2 + (iconSize ? iconSize + px / 3 : 0);
     for (int k = 0; k < shown; ++k) {
         const coop_shop::Row& r = view.rows[first + k];
         const int y = l.rowsY + k * l.line;
@@ -443,7 +635,8 @@ void DrawView(int W, int H) {
         const uint32_t priceColor = style == coop_shop::kRowUnavailable ? kUnavailable : style == coop_shop::kRowTooPoor ? kPoorPrice : kPrice;
         const int priceW = TextWidth(r.right);
         Text(right - priceW, y, r.right, priceColor);
-        TextFit(left + px / 2, y, r.label, right - priceW - px - (left + px / 2), labelColor);
+        if (iconSize && r.icon >= 0 && DrawIcon(r.icon, left + px / 2, y - px / 8 + (l.line - iconSize) / 2, iconSize)) InterlockedIncrement(&iconFrames);
+        TextFit(labelX, y, r.label, right - priceW - px - labelX, labelColor);
     }
     if (view.rowCount == 0) Text(left + px / 2, l.rowsY, "Nothing on offer here", kUnavailable);
     if (view.above || first > 0) Text(l.x + l.w - l.pad / 2 - TextWidth("^") / 2, l.rowsY, "^", kTextDim);
@@ -460,6 +653,7 @@ void DrawView(int W, int H) {
     TextFit(left, l.detailY, view.detail, right - left, kTextDim);
     const uint32_t statusColor = view.statusKind == coop_shop::kStatusGood ? kGood : view.statusKind == coop_shop::kStatusBad ? kBad : kText;
     TextFit(left, l.statusY, view.status, right - left, statusColor);
+    glyphStyle = view.padStyle == 2 ? 2 : 1;
     TextFit(left, l.hintY, view.hint, right - left, kHint);
 }
 
@@ -686,6 +880,76 @@ void DrawPage(int W, int H) {
     Rect(x, y + h - t, width, t, kFrameDim);
     for (int i = 0; i < n; ++i) Text(x + pad, y + pad + i * lh, lines[i], colors[i]);
     InterlockedIncrement(&pageFrames);
+}
+
+// A table card in the middle of the screen (the game over scoreboard): a title, a header row and
+// up to 16 rows of up to 6 columns. The first column is left aligned, the others are centred in
+// equal columns; a dim row (a player who left) is drawn in the dim colour.
+struct TableCard {
+    char title[96];
+    char subtitle[96];
+    int columns;
+    char header[6][20];
+    char cells[16][6][24];
+    bool dim[16];
+    int rows;
+    DWORD until;
+};
+SRWLOCK tableLock = SRWLOCK_INIT;
+TableCard tableShared{}, tableView{};
+volatile LONG tableShows = 0, tableFrames = 0;
+void ShowTable(const TableCard& card, DWORD ms) {
+    AcquireSRWLockExclusive(&tableLock);
+    tableShared = card;
+    tableShared.until = GetTickCount() + ms;
+    if (!tableShared.until) tableShared.until = 1;
+    ReleaseSRWLockExclusive(&tableLock);
+    InterlockedIncrement(&tableShows);
+}
+void HideTable() {
+    AcquireSRWLockExclusive(&tableLock);
+    tableShared.until = 0;
+    ReleaseSRWLockExclusive(&tableLock);
+}
+bool TakeTable() {
+    AcquireSRWLockShared(&tableLock);
+    tableView = tableShared;
+    ReleaseSRWLockShared(&tableLock);
+    return tableView.until && static_cast<LONG>(tableView.until - GetTickCount()) > 0;
+}
+void DrawTable(int W, int H) {
+    const TableCard& c = tableView;
+    const int cols = c.columns < 1 ? 1 : c.columns > 6 ? 6 : c.columns;
+    const int lh = font.metrics.lineHeight, t = font.px / 16 < 1 ? 1 : font.px / 16, pad = font.px;
+    const int width = W * 3 / 5 < font.px * 30 ? (font.px * 30 < W - 32 ? font.px * 30 : W - 32) : W * 3 / 5, x = (W - width) / 2;
+    const int inner = width - pad * 2;
+    const int nameW = inner * 2 / 5, colW = cols > 1 ? (inner - nameW) / (cols - 1) : 0;
+    const int lines = 2 + (c.subtitle[0] ? 1 : 0) + 1 + (c.rows > 0 ? c.rows : 1);
+    const int h = pad * 2 + lh * lines + lh / 2;
+    const int y = (H - h) / 2;
+    Rect(x, y, width, h, kPanel);
+    Rect(x, y, width, t, kFrame);
+    Rect(x, y + h - t, width, t, kFrameDim);
+    int row = y + pad;
+    Text(x + (width - TextWidth(c.title)) / 2, row, c.title, kHintTitle);
+    row += lh;
+    if (c.subtitle[0]) {
+        Text(x + (width - TextWidth(c.subtitle)) / 2, row, c.subtitle, kTextDim);
+        row += lh;
+    }
+    row += lh / 2;
+    auto cellX = [&](int col, const char* text) {
+        if (col == 0) return x + pad;
+        return x + pad + nameW + (col - 1) * colW + (colW - TextWidth(text)) / 2;
+    };
+    for (int col = 0; col < cols; ++col) TextFit(cellX(col, c.header[col]), row, c.header[col], col == 0 ? nameW : colW, kTextDim);
+    row += lh;
+    Rect(x + pad, row - t * 2, inner, t, kFrameDim);
+    if (c.rows <= 0) Text(x + pad, row, "-", kTextDim);
+    for (int r = 0; r < c.rows && r < 16; ++r, row += lh)
+        for (int col = 0; col < cols; ++col)
+            TextFit(cellX(col, c.cells[r][col]), row, c.cells[r][col], col == 0 ? nameW - pad / 2 : colW, c.dim[r] ? kTextDim : (col == 0 ? kTitle : kText));
+    InterlockedIncrement(&tableFrames);
 }
 
 // A black screen over an MP map's first moments ([MpMap] ArrivalCurtain): the
@@ -1181,6 +1445,12 @@ void SetStates(void* d, uint32_t w, uint32_t h) {
     VCall<HRESULT>(d, kDevSetViewport, &vp);
 }
 
+// The emote wheel (runtime_coop_emotes.inc).
+bool TakeEmoteWheel();
+void DrawEmoteWheel(int W, int H);
+// The downed state's bar, prompt and markers (runtime_coop_downed.inc).
+bool TakeDowned();
+void DrawDowned(int W, int H);
 void* activeBlock = nullptr;
 // 17.10.: the debug menu was drawn every frame and never seen; the guess was that the frame
 // ended on an offscreen target. It always does (18.10.: every frame, 1920x1080 render target):
@@ -1332,10 +1602,13 @@ void DrawFrame(uint32_t device) {
     }
     if (panel && InterlockedCompareExchange(&pointerOn, 0, 0))
         DrawPointer(static_cast<int>(InterlockedCompareExchange(&pointerX, 0, 0)), static_cast<int>(InterlockedCompareExchange(&pointerY, 0, 0)));
+    DrawEmoteWheel(static_cast<int>(desc.width), static_cast<int>(desc.height));
+    DrawDowned(static_cast<int>(desc.width), static_cast<int>(desc.height));
     if (bannerView.until && static_cast<LONG>(bannerView.until - GetTickCount()) > 0) DrawBanner(static_cast<int>(desc.width), static_cast<int>(desc.height));
     if (noteView.until && static_cast<LONG>(noteView.until - GetTickCount()) > 0) DrawNote();
     if (hintView.until && static_cast<LONG>(hintView.until - GetTickCount()) > 0) DrawHint(static_cast<int>(desc.width), static_cast<int>(desc.height));
     if (pageView.until && static_cast<LONG>(pageView.until - GetTickCount()) > 0) DrawPage(static_cast<int>(desc.width), static_cast<int>(desc.height));
+    if (tableView.until && static_cast<LONG>(tableView.until - GetTickCount()) > 0) DrawTable(static_cast<int>(desc.width), static_cast<int>(desc.height));
     Flush();
     // The panel shows the wave itself; the HUD keeps out of its way. The marks
     // stay under the HUD and away from the curtain, the panel and the banner.
@@ -1414,13 +1687,14 @@ void OnEndScene(safetyhook::Context& ctx) {
     }
     const bool banner = TakeBanner() | TakeNote();
     const bool hintUp = TakeHint();
-    const bool pageUp = TakePage();
+    const bool pageUp = TakePage() | TakeTable();
     const bool hudUp = TakeHud();
     const bool curtain = CurtainUp();
     const bool marksUp = TakeMarks();
     const bool subtitlesUp = TakeSubtitles();
+    const bool wheelUp = TakeEmoteWheel() | TakeDowned();
     veilNow = TakeVeil() && !InterlockedCompareExchange(&cameraHidden, 0, 0);
-    if ((!InterlockedCompareExchange(&visible, 0, 0) && !banner && !hintUp && !pageUp && !hudUp && !curtain && !marksUp && !subtitlesUp && !veilNow) ||
+    if ((!InterlockedCompareExchange(&visible, 0, 0) && !banner && !hintUp && !pageUp && !hudUp && !curtain && !marksUp && !subtitlesUp && !veilNow && !wheelUp) ||
         InterlockedCompareExchange(&disabled, 0, 0)) {
         InterlockedIncrement(&hiddenFrames);
         return;
