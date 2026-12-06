@@ -346,6 +346,19 @@ struct Config {
     unsigned rewardAmmoPerGun = 2, rewardMedPacks = 1, rewardMedSize = 1, rewardCredits = 1000, rewardStasis = 1;
     unsigned endlessFrom = 4, endlessTo = 9, endlessGrowthPercent = 20, bossEvery = 10;
     bool notices = true;
+    bool ubermorph = true;      // [Survival] Ubermorph: 0 = boss waves bring a stand-in instead
+    bool ubermorphPoke = true;  // [Survival] UbermorphPoke: a hit wakes one frozen after a kill
+    // Spawn sides (survival_ahead.h): spots and vents on the way onward out of the players'
+    // pocket win, spots inside it and short walks to unseen spots lose.
+    bool spawnFromAhead = true;
+    float aheadBonus = 6.0f, pocketPenalty = 6.0f, cornerPenalty = 5.0f, cornerPathMeters = 10.0f;
+    float minPathMeters = 10.0f, ventMinPathMeters = 8.0f;
+    unsigned aheadSharePercent = 55;
+    bool packVents = false;        // packs wait for a free vent instead of coming direct
+    float behindBonus = 1.0f;      // score for a point straight behind the player (was 3)
+    float spreadPenalty = 2.0f;    // per recent spawn within kSpreadAngle as seen from the player
+    bool misplacedRequeue = true;  // a direct enemy held far from its spot or in a wall is queued again
+    bool birthPlacement = true;    // a direct enemy is created on its spot instead of its engine target's
     bool hud = true;            // the status line on the co-op overlay instead of RIG notices
     unsigned noticeGapMs = 4000;
     unsigned showLastEnemies = 3;   // this many left (nothing more to spawn): marked on screen
@@ -535,6 +548,21 @@ inline Config ParseConfig(const std::string& text) {
     c.endlessGrowthPercent = UnsignedOr(ini, s, "EndlessGrowthPercent", 20, 0, 200, c);
     c.bossEvery = UnsignedOr(ini, s, "BossEvery", 10, 0, kMaxWaves, c);
     c.notices = UnsignedOr(ini, s, "Notices", 1, 0, 1, c) != 0;
+    c.ubermorph = UnsignedOr(ini, s, "Ubermorph", 1, 0, 1, c) != 0;
+    c.ubermorphPoke = UnsignedOr(ini, s, "UbermorphPoke", 1, 0, 1, c) != 0;
+    c.spawnFromAhead = UnsignedOr(ini, s, "SpawnFromAhead", 1, 0, 1, c) != 0;
+    c.aheadBonus = FloatOr(ini, s, "AheadBonus", 6.0f, 0.0f, 30.0f, c);
+    c.pocketPenalty = FloatOr(ini, s, "PocketPenalty", 6.0f, 0.0f, 30.0f, c);
+    c.cornerPenalty = FloatOr(ini, s, "CornerPenalty", 5.0f, 0.0f, 30.0f, c);
+    c.cornerPathMeters = FloatOr(ini, s, "CornerPathMeters", 10.0f, 0.0f, 40.0f, c);
+    c.minPathMeters = FloatOr(ini, s, "MinPathMeters", 10.0f, 0.0f, 40.0f, c);
+    c.ventMinPathMeters = FloatOr(ini, s, "VentMinPathMeters", 8.0f, 0.0f, 40.0f, c);
+    c.aheadSharePercent = UnsignedOr(ini, s, "AheadSharePercent", 55, 30, 100, c);
+    c.packVents = UnsignedOr(ini, s, "PackVents", 0, 0, 1, c) != 0;
+    c.behindBonus = FloatOr(ini, s, "BehindBonus", 1.0f, 0.0f, 10.0f, c);
+    c.spreadPenalty = FloatOr(ini, s, "SpreadPenalty", 2.0f, 0.0f, 10.0f, c);
+    c.misplacedRequeue = UnsignedOr(ini, s, "MisplacedRequeue", 1, 0, 1, c) != 0;
+    c.birthPlacement = UnsignedOr(ini, s, "BirthPlacement", 1, 0, 1, c) != 0;
     c.hud = UnsignedOr(ini, s, "Hud", 1, 0, 1, c) != 0;
     c.noticeGapMs = UnsignedOr(ini, s, "NoticeGapMs", 4000, 1000, 60000, c);
     c.showLastEnemies = UnsignedOr(ini, s, "ShowLastEnemies", 3, 0, 8, c);
@@ -999,7 +1027,11 @@ inline const char* VerdictName(PointVerdict v) {
     return i < static_cast<unsigned>(PointVerdict::Count) ? names[i] : "?";
 }
 constexpr float kSameFloor = 2.5f;   // height difference still counted as the same floor
-struct PointRules { float minDistance = 12, botMinDistance = 12, maxDistance = 25, idealDistance = 18, floorBand = 3, maxPathFactor = 2.2f, recentRadius = 4, otherFloorBonus = 0; };
+struct PointRules {
+    float minDistance = 12, botMinDistance = 12, maxDistance = 25, idealDistance = 18, floorBand = 3, maxPathFactor = 2.2f, recentRadius = 4, otherFloorBonus = 0;
+    float behindBonus = 3, spreadPenalty = 0;
+};
+constexpr float kSpreadCos = 0.819f;   // cos 35 deg
 inline PointRules RulesOf(const Config& c) {
     PointRules r;
     r.minDistance = c.minDistance;
@@ -1009,6 +1041,8 @@ inline PointRules RulesOf(const Config& c) {
     r.floorBand = c.floorBand;
     r.maxPathFactor = c.maxPathFactor;
     r.otherFloorBonus = c.otherFloorBonus;
+    r.behindBonus = c.behindBonus;
+    r.spreadPenalty = c.spreadPenalty;
     return r;
 }
 // The checks that need no engine call: distance to every viewer, the floor band
@@ -1025,8 +1059,9 @@ inline PointVerdict CheckPoint(const V3& point, const V3& anchor, const V3* view
     if (pathLength > fromAnchor * rules.maxPathFactor + 4.0f) return PointVerdict::PathTooLong;
     return PointVerdict::Ok;
 }
-// Higher is better: near the ideal distance, behind the anchor's facing, away
-// from the last spots used, a little noise so equal spots take turns.
+// Higher is better: near the ideal distance, a little behind the anchor's facing, away
+// from the last spots used and from the directions they came from (at a crossing the
+// waves come down every way), a little noise so equal spots take turns.
 inline float ScorePoint(const V3& point, const V3& anchor, const V3& anchorForward, const V3* recent, size_t recentCount,
                         const PointRules& rules, float noise01) {
     const float d = Distance(point, anchor);
@@ -1036,11 +1071,15 @@ inline float ScorePoint(const V3& point, const V3& anchor, const V3& anchorForwa
     const float fwd = std::sqrt(anchorForward.x * anchorForward.x + anchorForward.z * anchorForward.z);
     if (flat > 0.01f && fwd > 0.01f) {
         const float dot = (to.x * anchorForward.x + to.z * anchorForward.z) / (flat * fwd);
-        score -= dot * 3.0f;   // behind the player scores up to 3 more
+        score -= dot * rules.behindBonus;   // behind the player scores up to behindBonus more
     }
     if (std::fabs(point.y - anchor.y) > kSameFloor) score += rules.otherFloorBonus;
-    for (size_t i = 0; i < recentCount; ++i)
+    for (size_t i = 0; i < recentCount; ++i) {
         if (Distance(point, recent[i]) < rules.recentRadius) score -= 4.0f;
+        const V3 r = Sub(recent[i], anchor);
+        const float rf = std::sqrt(r.x * r.x + r.z * r.z);
+        if (rules.spreadPenalty > 0.0f && flat > 0.01f && rf > 0.01f && (to.x * r.x + to.z * r.z) / (flat * rf) > kSpreadCos) score -= rules.spreadPenalty;
+    }
     return score + noise01;
 }
 // Ring seeds around the anchor, the ring behind the player first.

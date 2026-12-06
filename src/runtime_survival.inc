@@ -372,6 +372,18 @@ bool NavWalk(const V3& from, const V3& to, V3& end, float& length) {
     length = survival::PathLength(list, static_cast<size_t>(n));
     return true;
 }
+// The walk from -> to as waypoints; false without a level space or a walk that starts elsewhere.
+bool NavPoints(const V3& from, const V3& to, std::vector<V3>& out) {
+    out.clear();
+    const uint32_t space = LevelSpace();
+    if (!space) return false;
+    float a[3] = {from.x, from.y, from.z}, b[3] = {to.x, to.y, to.z};
+    float points[kMaxWaypoints][3];
+    const int n = PathRaw(space, a, b, points, kMaxWaypoints);
+    if (n < 2) return false;
+    for (int i = 0; i < n; ++i) out.push_back({points[i][0], points[i][1], points[i][2]});
+    return survival::Distance(out[0], from) <= 5.0f;
+}
 volatile LONG casts = 0, castFaults = 0, wallNudges = 0, wallRefusals = 0;
 // True when nothing of the world stands between a and b.
 bool Clear(const V3& a, const V3& b, uint32_t exclude) {
@@ -381,6 +393,75 @@ bool Clear(const V3& a, const V3& b, uint32_t exclude) {
     InterlockedIncrement(&casts);
     if (!CastRaw(from, to, exclude, fraction, hit)) { InterlockedIncrement(&castFaults); return true; }   // a faulted cast counts as seen
     return fraction >= 0.999f;
+}
+// One hit on the Ubermorph through the turret's damage path (runtime_coop_turret.inc SendHitRaw):
+// DamageData ctor, impact direction, the delayed iMsgDamage sender, destructor. -1 when the
+// bytes do not match, 0 sent, otherwise it faulted.
+volatile LONG uberPokes = 0, uberPokeFaults = 0;
+int PokeUbermorph(uint32_t actor, uint32_t attacker, const V3& pos, const V3& eye) {
+    constexpr uint32_t kCtorRva = 0xACFDE0, kDirRva = 0xAAE130, kSendRva = 0xAAE1E0, kDtorRva = 0x477540, kModGun = 4;
+    static int verified = 0;   // 0 not checked, 1 ok, -1 mismatch
+    if (!verified) {
+        static const unsigned char kCtor[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x08, 0x53, 0x56, 0x8B, 0xF1, 0xE8};
+        static const unsigned char kCtorVtable[] = {0xC7, 0x06, 0x4C, 0xC7, 0xB5, 0x01};
+        static const unsigned char kDir[] = {0x55, 0x8B, 0xEC, 0x83, 0xE4, 0xF0, 0x83, 0xEC, 0x10, 0x8B, 0x45, 0x08, 0x8B, 0x55, 0x0C, 0x0F, 0x28, 0x00};
+        static const unsigned char kSend[] = {0x51, 0x56, 0x8B, 0x35, 0x24, 0x0E, 0x05, 0x02, 0x57, 0x8B, 0x7C, 0x24, 0x10, 0x85, 0xFF, 0x74, 0x7D};
+        static const unsigned char kSendPush[] = {0x68, 0x68, 0xEE, 0x09, 0x02};
+        static const unsigned char kDtor[] = {0x56, 0x8B, 0xF1, 0x8B, 0x8E, 0x80, 0x00, 0x00, 0x00, 0x8D, 0x86, 0x80, 0x00, 0x00, 0x00, 0x85, 0xC9};
+        auto same = [](uint32_t rva, const unsigned char* bytes, size_t size) {
+            unsigned char now[24]{};
+            return size <= sizeof(now) && Read(base + rva, now, size) && std::memcmp(now, bytes, size) == 0;
+        };
+        verified = same(kCtorRva, kCtor, sizeof(kCtor)) && same(kCtorRva + 0x39, kCtorVtable, sizeof(kCtorVtable)) && same(kDirRva, kDir, sizeof(kDir)) &&
+                           same(kSendRva, kSend, sizeof(kSend)) && same(kSendRva + 0x82, kSendPush, sizeof(kSendPush)) && same(kDtorRva, kDtor, sizeof(kDtor))
+                       ? 1 : -1;
+        Event("ubermorph poke: damage path %s", verified > 0 ? "verified" : "MISMATCH, no pokes");
+    }
+    if (verified < 0) return -1;
+    using Ctor = void*(__thiscall*)(void*, uint32_t, uint32_t, float, uint32_t, const float*, int, uint32_t, uint32_t, float);
+    using Dir = void(__thiscall*)(void*, const float*, const float*);
+    using Send = void(__cdecl*)(uint32_t, const void*);
+    using Dtor = void(__thiscall*)(void*);
+    alignas(16) unsigned char data[0xB0];
+    std::memset(data, 0, sizeof(data));
+    alignas(16) float at[4] = {pos.x, pos.y + 1.0f, pos.z, 1.0f}, from[4] = {eye.x, eye.y, eye.z, 1.0f};
+    volatile bool built = false;
+    int result = 0;
+    __try {
+        reinterpret_cast<Ctor>(base + kCtorRva)(data, attacker, 0, 1.0f, kModGun, at, 0, 0, 0, 0.0f);
+        built = true;
+        reinterpret_cast<Dir>(base + kDirRva)(data, from, at);
+        reinterpret_cast<Send>(base + kSendRva)(actor, data);
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        result = 1;
+    }
+    if (built) {
+        __try {
+            reinterpret_cast<Dtor>(base + kDtorRva)(data);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            result |= 2;
+        }
+    }
+    return result;
+}
+// Off the nav mesh: no path from here to any living player starts within 1.5 m of the spot.
+volatile LONG offMeshKills = 0;
+bool OffMesh(const V3& pos, const Viewer* viewers, unsigned count) {
+    const uint32_t space = LevelSpace();
+    if (!space) return false;
+    bool asked = false;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!viewers[i].alive) continue;
+        float a[3] = {pos.x, pos.y, pos.z}, b[3] = {viewers[i].feet.x, viewers[i].feet.y, viewers[i].feet.z};
+        float points[kMaxWaypoints][3];
+        const int n = PathRaw(space, a, b, points, kMaxWaypoints);
+        // no walk at all says nothing about the spot (the player may be off the mesh himself)
+        if (n < 2) continue;
+        asked = true;
+        const float dx = points[0][0] - pos.x, dz = points[0][2] - pos.z;
+        if (dx * dx + dz * dz <= 2.25f && std::fabs(points[0][1] - pos.y) <= 2.0f) return false;
+    }
+    return asked;
 }
 // Room around a direct spawn spot. A body that appears against a wall can end
 // up inside it (09.10.: necromorphs stuck in walls): eight rays at waist
@@ -929,7 +1010,10 @@ struct Tracked {
     Guid guid{}, donor{};
     LONG serviceEpoch = 0;
     std::string family;
-    bool vent = false, unkillable = false;
+    bool vent = false, unkillable = false, stillLogged = false, offMesh = false;
+    uint32_t meshCheckAt = 0;   // OffMesh at most every 2 s
+    uint32_t pokeAt = 0;        // the frozen Ubermorph's last poke
+    unsigned pokes = 0;
     unsigned wave = 0;
     survival::Watch watch;
     bool sawFirstPos = false, killSent = false;
@@ -952,9 +1036,20 @@ struct Tracked {
     bool arrivalChecked = false;
     bool super = false;         // Versus: a super slasher (its skin, or the super health alone)
     int targetKind = 0;         // Versus: what it goes for (1 human, 2 necro player, 3 other)
+    // Direct spawns: how it was born (0 placed afterwards, 1 asked but not reached, 2 packet
+    // transform, 3 packet and location branch) and where it stood 0.1/0.5/1/3 s later.
+    unsigned birth = 0, traced = 0;
+    V3 trace[4];
+    bool haveEngineSpot = false;
+    V3 engineSpot;              // where the engine target's own matrix would have put it
     uint32_t farSince = 0;      // since when it is farther than CatchUpMeters from every living player
 };
 std::vector<Tracked> tracked;
+volatile LONG birthsTried = 0, birthsPacket = 0, birthsLocation = 0, birthsHeld = 0, birthsMoved = 0, placedHeld = 0, placedMoved = 0;
+volatile LONG teleportsRetail = 0, teleportsFallback = 0;
+const char* BirthName(unsigned birth) {
+    return birth == 3 ? "packet+location" : birth == 2 ? "packet" : birth == 1 ? "missed" : "off";
+}
 // Where the vent arrivals came out, 3 s after the spawn: near the chosen vent,
 // near the spawner's own (the redirect did not take), or elsewhere.
 volatile LONG arrivalsAtChosen = 0, arrivalsAtOwn = 0, arrivalsElsewhere = 0;
@@ -1011,6 +1106,9 @@ uint32_t endingPlayer = 0, endingRunningSince = 0;
 bool endingSeen = false;
 struct ChargeEdit { uint32_t packet; float oldStart, newStart; uint8_t oldVis, newVis; };
 std::vector<ChargeEdit> chargeEdits;
+constexpr uint32_t kPukerVtable = 0x1789018, kRangedChance = 0x168, kRangedMax = 0x188;
+struct RangedEdit { uint32_t packet; float oldChance, newChance; };
+std::vector<RangedEdit> rangedEdits;
 uint32_t chargeMaxBefore = 0;
 bool chargeMaxSet = false;
 struct AwareCounts {
@@ -1048,7 +1146,7 @@ struct Run {
     unsigned number = 0, wave = 0, bestBefore = 0;
     bool keepOpenedVents = false, allVentsOpen = false;
     bool placeDividersAtBirth = false;
-    unsigned dividerPlacementLines = 0;
+    unsigned birthLines = 0;
     int zoneObjectivesSeen = -2;
     LONG zoneVentResets = -1;
     std::string map;   // the map this run is on (Map=any)
@@ -1090,6 +1188,9 @@ struct Run {
     std::vector<V3> seeds;
     size_t seedNext = 0;
     V3 best, ready;
+    survival_ahead::Verdict bestSide, readySide;   // spawn sides of the best and the ready spot
+    float readyScore = 0.0f;
+    bool readyUseful = false;
     float bestScore = -1e9f;
     bool haveBest = false;
     uint32_t readyAt = 0;
@@ -1103,7 +1204,7 @@ struct Run {
     std::vector<V3> recent;    // last spots used
     std::vector<V3> goodSpots; // spots that passed every check, re-checked before reuse
     unsigned goodNext = 0;
-    unsigned spawnLines = 0, refuseLines = 0, killLines = 0, poolLines = 0;
+    unsigned spawnLines = 0, refuseLines = 0, killLines = 0, poolLines = 0, traceLines = 0;
     // Mercenaries (DS2Coop_GameMode 1): a clock instead of waves, in game time
     bool mercs = false, mercsOver = false, mercsCleared = false, finalDone = false;
     int64_t clockMs = 0;
@@ -1518,7 +1619,7 @@ float MarkerDrop(size_t m) {
 // walk that gives no answer (player off the mesh, no level space) is not kept and lets it be.
 constexpr float kReachSlack = 2.5f;
 constexpr uint32_t kReachKeepMs = 20000;
-struct MarkerReach { uint32_t at = 0; int state = -1; float gap = 0.0f, length = -1.0f; V3 feet{}; };
+struct MarkerReach { uint32_t at = 0; int state = -1; float gap = 0.0f, length = -1.0f; V3 feet{}; std::vector<V3> walk; };
 std::vector<MarkerReach> markerReach;
 LONG markerReachResets = -1;
 volatile LONG reachWalks = 0, reachCut = 0, reachUnknown = 0, reachLines = 0, windingLines = 0;
@@ -1538,10 +1639,11 @@ bool MarkerReachable(size_t m, const V3& feet, uint32_t now) {
     }
     if (MarkerDrop(m) < 0.0f) return true;   // no floor known: the height rule decides
     const V3 floor = markerFloor[m];
-    V3 end;
-    float length = 0.0f;
+    std::vector<V3> walk;
     InterlockedIncrement(&reachWalks);
-    if (!NavWalk(feet, floor, end, length)) { InterlockedIncrement(&reachUnknown); return true; }
+    if (!NavPoints(feet, floor, walk)) { InterlockedIncrement(&reachUnknown); return true; }
+    const V3 end = walk.back();
+    const float length = survival::PathLength(walk.data(), walk.size());
     const float gap = survival::Distance(end, floor);
     const int state = gap <= kReachSlack ? 1 : 0;
     if (state != r.state && InterlockedIncrement(&reachLines) <= 64) {
@@ -1550,8 +1652,12 @@ bool MarkerReachable(size_t m, const V3& feet, uint32_t now) {
               marker.x, marker.y, marker.z, state ? "reachable" : "CUT OFF, not used", feet.x, feet.y, feet.z, gap, length);
     }
     if (!state) InterlockedIncrement(&reachCut);
-    r = MarkerReach{now, state, gap, length, feet};
+    r = MarkerReach{now, state, gap, length, feet, std::move(walk)};
     return state == 1;
+}
+// The walk MarkerReachable kept for a reachable vent (from a player's feet), or null.
+const std::vector<V3>* MarkerWalkPoints(size_t m) {
+    return m < markerReach.size() && markerReach[m].state == 1 && markerReach[m].walk.size() >= 2 ? &markerReach[m].walk : nullptr;
 }
 // The walk to a reachable vent's floor from MarkerReachable's last answer, -1 when unknown.
 float MarkerWalk(size_t m) {
@@ -1864,9 +1970,11 @@ void DeleteZombies(uint32_t lm) {
 }
 
 void PayRunEnd();   // below, with Retire
+void AheadRunEnd();   // below, with the spawn sides
 void EndRun(const char* why, uint32_t now) {
     PayRunEnd();
     if (run.state == State::Off) return;
+    AheadRunEnd();
     // the wave reached counts however the run ends (death, restart, way back);
     // a Mercenaries run keeps its score instead (MercsOver)
     if (run.versus) {
@@ -1936,17 +2044,7 @@ void EndRun(const char* why, uint32_t now) {
 }
 
 // --- availability ---
-safetyhook::MidHook dividerLocationHook;
-
-void OnDividerLocation(SafetyHookContext& ctx) {
-    auto* placement = dividerPlacement;
-    if (!placement || placement->frame != ctx.esp || placement->spawner != ctx.edi ||
-        !ctx.ebx || ctx.ebx != lastCreatedActor) return;
-    // FuncSpawn's location branch applies this matrix to both the actor and its movement component.
-    placement->locationApplied = true;
-    ctx.ebp = reinterpret_cast<uintptr_t>(placement->matrix);
-    ctx.eip = base + 0xACB36C;
-}
+// The birth location hook lives with the extra spawns (runtime_more_enemies.inc).
 
 // A Stalker hides behind CoverNodes, peeks and charges from there. The nodes exist in only
 // seven campaign archives (the stalker rooms, ch04_asc among them); on the MP maps and the
@@ -2063,11 +2161,13 @@ void Probe(uint32_t now, bool quiet = false) {
         const int arenaIndex = coop_arena::ArenaIndex(run.map.c_str());
         const bool excluded = arenaIndex >= 0 && coop_arena::Excludes(coop_arena::kArenas[arenaIndex], f.family);
         const bool mapOut = !survival::MapAllowsFamily(cfg, run.map, family);
+        const bool uberOff = !cfg.ubermorph && survival::Unkillable(family);
         const bool ventsOnly = ArenaVentsOnly();
-        const bool missingLocation = run.placeDividersAtBirth && family == "DividerCore" && !dividerLocationHook;
-        const bool ok = ((resolvable > 0 && !ventsOnly) || ventOk) && !noCover && !excluded && !mapOut && !missingLocation;
+        const bool missingLocation = run.placeDividersAtBirth && family == "DividerCore" && !birthLocationHook;
+        const bool ok = ((resolvable > 0 && !ventsOnly) || ventOk) && !noCover && !excluded && !mapOut && !uberOff && !missingLocation;
         if (ok) run.available.insert(family);
         const char* why = ok ? "" : missingLocation ? "Divider spawn location hook unavailable"
+                                  : uberOff ? "[Survival] Ubermorph=0"
                                   : mapOut ? "[MapFamilies] leaves it out on this map"
                                   : excluded ? "the arena leaves it out (exclude= in its arena file)"
                                   : ventsOnly && !ventOk ? "the arena spawns only through vents (spawns=vents) and no vent of it has a donor of this family"
@@ -2307,13 +2407,184 @@ int MarkerIndex(const Guid& vent) {
 // through a free slasher spawner of the same kind (wall or floor). The spawner's
 // spawning header is pointed at the chosen vent (ventRedirect, OnLookup); the
 // vent least recently used goes first.
+// --- spawn sides (survival_ahead.h) ---
+// Per living player: walks to far places of the map (open vents, spawn points, an arena's
+// walk) show the gate out of his pocket. Built a few walks per tick and kept until he moves
+// 4 m or 15 s pass. Spots and vents on the way through that gate win, spots in his pocket
+// and short walks to unseen spots lose; with no clear gate the old score alone decides.
+constexpr unsigned kAheadViewers = 8, kAheadTargets = 8;
+constexpr float kAheadMoved = 4.0f, kAheadStale = 6.0f;
+constexpr uint32_t kAheadKeepMs = 15000;
+struct AheadCache {
+    bool valid = false, building = false;
+    V3 feet, buildFeet;
+    uint32_t builtAt = 0;
+    survival_ahead::Model model;
+    std::vector<V3> targets, onwardSeeds;
+    std::vector<std::vector<V3>> paths;
+    std::vector<survival_ahead::Probe> probes;
+    size_t next = 0;
+    int usefulLogged = -1;
+};
+AheadCache aheadCache[kAheadViewers];
+struct AheadStats {
+    unsigned builds = 0, useful = 0, walks = 0, scored = 0, shortPath = 0, corner = 0, side[4]{};
+    unsigned chosen = 0, chosenSide[4]{}, chosenCorner = 0, fallback = 0;
+    unsigned ventScored = 0, ventSide[4]{}, ventCorner = 0, ventShort = 0, ventShortUsed = 0, ventChosenSide[4]{};
+    float lastShare = 0.0f;
+};
+AheadStats aheadWave, aheadRun;
+volatile LONG aheadLines = 0;
+survival_ahead::Params AheadParams() {
+    survival_ahead::Params p;
+    p.onwardBonus = cfg.aheadBonus;
+    p.pocketPenalty = cfg.pocketPenalty;
+    p.cornerPenalty = cfg.cornerPenalty;
+    p.cornerPath = cfg.cornerPathMeters;
+    p.minShare = static_cast<float>(cfg.aheadSharePercent) / 100.0f;
+    return p;
+}
+void AheadCount(unsigned AheadStats::*field) { ++(aheadWave.*field); ++(aheadRun.*field); }
+void AheadSide(unsigned (AheadStats::*field)[4], survival_ahead::Side s) {
+    const unsigned i = static_cast<unsigned>(s) & 3u;
+    ++(aheadWave.*field)[i];
+    ++(aheadRun.*field)[i];
+}
+// Far places to walk to from `feet`: the farthest per 45 degree sector, at most eight.
+void AheadTargets(const V3& feet, std::vector<V3>& out) {
+    out.clear();
+    std::vector<V3> all;
+    for (size_t m = 0; m < std::size(ds2::kSurvivalVentMarkers); ++m) {
+        const auto& marker = ds2::kSurvivalVentMarkers[m];
+        if (!survival::EqualNoCase(marker.map, run.map.c_str()) || !VentAvailable(marker)) continue;
+        all.push_back(m < markerFloor.size() && markerDrop[m] >= 0.0f ? markerFloor[m] : V3{marker.x, marker.y, marker.z});
+    }
+    V3 points[32];
+    const unsigned n = ReadSpawnPoints(points, 32);
+    all.insert(all.end(), points, points + n);
+    if (const coop_arena::Arena* a = RunArena()) {
+        for (unsigned i = 0; i < a->walkCount; i += 4) all.push_back({a->walk[i][0], a->walk[i][1], a->walk[i][2]});
+        for (unsigned i = 0; i < a->spotCount; ++i) all.push_back({a->spots[i][0], a->spots[i][1], a->spots[i][2]});
+    }
+    const float nearest = 15.0f;   // the walk must still reach 20 m (farMeters)
+    V3 farthest[8];
+    float bestD[8]{};
+    for (const V3& t : all) {
+        const float d = survival::FlatDistance(t, feet);
+        if (d < nearest || d > 150.0f || std::fabs(t.y - feet.y) > 12.0f) continue;
+        const float a = std::atan2(t.x - feet.x, t.z - feet.z) + 3.14159265f;
+        const unsigned sector = static_cast<unsigned>(a / (6.2831853f / 8.0f)) & 7u;
+        if (d > bestD[sector]) { bestD[sector] = d; farthest[sector] = t; }
+    }
+    for (unsigned s = 0; s < 8 && out.size() < kAheadTargets; ++s)
+        if (bestD[s] > 0.0f) out.push_back(farthest[s]);
+}
+// A few more walks of viewer i's model; returns the model when it is current for `feet`.
+const survival_ahead::Model* AheadModel(unsigned i, const V3& feet, uint32_t now, unsigned budget) {
+    if (!cfg.spawnFromAhead || i >= kAheadViewers) return nullptr;
+    AheadCache& c = aheadCache[i];
+    const bool current = c.valid && survival::Distance(c.feet, feet) <= kAheadMoved && now - c.builtAt < kAheadKeepMs;
+    if (!current && (!c.building || survival::Distance(c.buildFeet, feet) > 2.0f * kAheadMoved)) {
+        c.building = true;
+        c.buildFeet = feet;
+        c.next = 0;
+        c.probes.clear();
+        c.paths.clear();
+        AheadTargets(feet, c.targets);
+    }
+    const survival_ahead::Params p = AheadParams();
+    std::vector<V3> walk;
+    for (unsigned k = 0; c.building && k < budget && c.next < c.targets.size(); ++k) {
+        const V3 target = c.targets[c.next++];
+        ++aheadWave.walks;
+        ++aheadRun.walks;
+        survival_ahead::Probe probe;
+        // a walk that stops short of its place (a closed door) says nothing about the way on
+        if (!NavPoints(c.buildFeet, target, walk) || survival::Distance(walk.back(), target) > 4.0f) continue;
+        if (!survival_ahead::ProbeOf(walk.data(), walk.size(), p, probe)) continue;
+        c.probes.push_back(probe);
+        c.paths.push_back(walk);
+    }
+    if (c.building && c.next >= c.targets.size()) {
+        c.building = false;
+        c.valid = true;
+        c.feet = c.buildFeet;
+        c.builtAt = now ? now : 1;
+        c.model = survival_ahead::BuildModel(c.feet, c.probes, p);
+        // spots along the walks through the gate, at the ideal distance and a little short of the farthest
+        c.onwardSeeds.clear();
+        for (const auto& path : c.paths) {
+            if (!c.model.useful || !survival_ahead::PassesExit(path.data(), path.size(), c.model, p)) continue;
+            for (const float want : {cfg.idealDistance, MaxDistanceHere() - 3.0f}) {
+                float walked = 0.0f;
+                for (size_t k = 1; k < path.size(); ++k) {
+                    const float seg = survival::Distance(path[k - 1], path[k]);
+                    if (seg > 0.0f && walked + seg >= want) {
+                        const float t = (want - walked) / seg;
+                        c.onwardSeeds.push_back({path[k - 1].x + (path[k].x - path[k - 1].x) * t, path[k - 1].y + (path[k].y - path[k - 1].y) * t,
+                                                 path[k - 1].z + (path[k].z - path[k - 1].z) * t});
+                        break;
+                    }
+                    walked += seg;
+                }
+            }
+            if (c.onwardSeeds.size() >= 12) break;
+        }
+        c.paths.clear();
+        AheadCount(&AheadStats::builds);
+        if (c.model.useful) AheadCount(&AheadStats::useful);
+        aheadWave.lastShare = aheadRun.lastShare = c.model.share;
+        const int useful = c.model.useful ? 1 : 0;
+        if ((useful != c.usefulLogged || InterlockedCompareExchange(&aheadLines, 0, 0) < 12) && InterlockedIncrement(&aheadLines) <= 80) {
+            if (c.model.useful)
+                Event("spawn sides for player %u at (%.1f %.1f %.1f): %zu of %zu walks to far places counted, the gate at (%.1f %.1f %.1f) carries %.0f %%: "
+                      "spots through it win, spots behind him lose, %zu onward seeds",
+                      i, c.feet.x, c.feet.y, c.feet.z, c.probes.size(), c.targets.size(), c.model.exit.x, c.model.exit.y, c.model.exit.z, c.model.share * 100.0f,
+                      c.onwardSeeds.size());
+            else
+                Event("spawn sides for player %u at (%.1f %.1f %.1f): %zu of %zu walks counted, no gate carries %u %% (best %.0f %%): the old score decides",
+                      i, c.feet.x, c.feet.y, c.feet.z, c.probes.size(), c.targets.size(), cfg.aheadSharePercent, c.model.share * 100.0f);
+        }
+        c.usefulLogged = useful;
+    }
+    // while a new model is built the last one still counts for a player who moved only a little
+    return c.valid && survival::Distance(c.feet, feet) <= kAheadStale ? &c.model : nullptr;
+}
+const std::vector<V3>* AheadSeeds(unsigned i, const V3& feet) {
+    if (!cfg.spawnFromAhead || i >= kAheadViewers) return nullptr;
+    const AheadCache& c = aheadCache[i];
+    return c.valid && c.model.useful && survival::Distance(c.feet, feet) <= kAheadStale ? &c.onwardSeeds : nullptr;
+}
+void AheadLine(const char* what, const AheadStats& s);
+// The run's totals (the clock modes have no wave end), and fresh models for the next run.
+void AheadRunEnd() {
+    if (aheadRun.builds || aheadRun.ventScored) AheadLine("this run", aheadRun);
+    for (auto& c : aheadCache) c = AheadCache{};
+    aheadWave = aheadRun = AheadStats{};
+}
+void AheadLine(const char* what, const AheadStats& s) {
+    Event("    spawn sides (%s): SpawnFromAhead=%d models=%u with_gate=%u walks=%u last_share=%.0f%% | direct scored=%u onward=%u side=%u pocket=%u unknown=%u corner=%u "
+          "short_walk=%u chosen=%u (onward %u side %u pocket %u unknown %u corner %u, fallback %u) | vents scored=%u onward=%u side=%u pocket=%u unknown=%u corner=%u "
+          "short=%u short_used=%u chosen onward=%u side=%u pocket=%u unknown=%u",
+          what, cfg.spawnFromAhead ? 1 : 0, s.builds, s.useful, s.walks, s.lastShare * 100.0f, s.scored, s.side[1], s.side[2], s.side[3], s.side[0], s.corner,
+          s.shortPath, s.chosen, s.chosenSide[1], s.chosenSide[2], s.chosenSide[3], s.chosenSide[0], s.chosenCorner, s.fallback, s.ventScored, s.ventSide[1],
+          s.ventSide[2], s.ventSide[3], s.ventSide[0], s.ventCorner, s.ventShort, s.ventShortUsed, s.ventChosenSide[1], s.ventChosenSide[2], s.ventChosenSide[3],
+          s.ventChosenSide[0]);
+}
+
 bool TryVent(const survival::Item& item, uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     unsigned living = 0;
     for (unsigned i = 0; i < viewerCount; ++i) living += viewers[i].alive ? 1u : 0u;
     const float ventMin = survival::VentMinFor(cfg, living);
-    struct Pick { size_t spot = SIZE_MAX, marker = SIZE_MAX; float nearest = 0.0f, roll = 0.0f; uint32_t used = 0; float walk = -1.0f; };
-    Pick pick, winding;
+    struct Pick { size_t spot = SIZE_MAX, marker = SIZE_MAX; float nearest = 0.0f, roll = 0.0f; uint32_t used = 0; float walk = -1.0f; float score = -1e9f; survival_ahead::Verdict side; };
+    Pick pick, winding, tooShort;
     reachRewalks = 6;
+    // each living player's gate, a walk more per call while it is built
+    const survival_ahead::Params sideParams = AheadParams();
+    const survival_ahead::Model* sides[8]{};
+    if (cfg.spawnFromAhead)
+        for (unsigned i = 0; i < viewerCount && i < 8; ++i)
+            if (viewers[i].alive) sides[i] = AheadModel(i, viewers[i].feet, now, 1);
     const size_t count = ventSpots.size();
     const bool enhancedAllowed = !item.package.empty() || ItemEnhanced();
     for (size_t k = 0; k < count; ++k) {
@@ -2341,10 +2612,11 @@ bool TryVent(const survival::Item& item, uint32_t now, const Viewer* viewers, un
             // the radius counts from the living: a body that waits for its respawn draws no enemies
             float nearest = 1e9f, nearestFeetY = 0.0f;
             V3 nearestFeet{};
+            unsigned nearestIndex = 0;
             for (unsigned i = 0; i < viewerCount; ++i)
                 if (viewers[i].alive) {
                     const float away = survival::Distance(at, viewers[i].feet);
-                    if (away < nearest) { nearest = away; nearestFeetY = viewers[i].feet.y; nearestFeet = viewers[i].feet; }
+                    if (away < nearest) { nearest = away; nearestFeetY = viewers[i].feet.y; nearestFeet = viewers[i].feet; nearestIndex = i; }
                 }
             if (nearest < ventMin) { ++run.refusals.ventClose; continue; }
             if (nearest > VentMaxDistanceHere(now)) { ++run.refusals.ventFar; continue; }
@@ -2380,6 +2652,23 @@ bool TryVent(const survival::Item& item, uint32_t now, const Viewer* viewers, un
                 if (winding.spot == SIZE_MAX || walk < winding.walk) winding = Pick{index, m, nearest, roll, markerUsedAt[m], walk};
                 continue;
             }
+            if (cfg.spawnFromAhead) {
+                // the side its walk comes from; a vent a few steps away is used only when no other is left
+                const std::vector<V3>* path = MarkerWalkPoints(m);
+                survival_ahead::Verdict side;
+                if (path) side = survival_ahead::Classify(path->data(), path->size(), nearestIndex < 8 && sides[nearestIndex] ? *sides[nearestIndex] : survival_ahead::Model{}, sideParams);
+                AheadCount(&AheadStats::ventScored);
+                AheadSide(&AheadStats::ventSide, side.side);
+                if (side.corner) AheadCount(&AheadStats::ventCorner);
+                if (walk >= 0.0f && walk < cfg.ventMinPathMeters) {
+                    AheadCount(&AheadStats::ventShort);
+                    if (tooShort.spot == SIZE_MAX || walk > tooShort.walk) { tooShort = Pick{index, m, nearest, roll, markerUsedAt[m], walk}; tooShort.side = side; }
+                    continue;
+                }
+                const float score = survival_ahead::VentScore(side, !markerUsedAt[m], now - markerUsedAt[m], roll);
+                if (pick.spot == SIZE_MAX || score > pick.score) { pick = Pick{index, m, nearest, roll, markerUsedAt[m], walk}; pick.score = score; pick.side = side; }
+                continue;
+            }
             if (pick.spot == SIZE_MAX || markerUsedAt[m] < pick.used || (markerUsedAt[m] == pick.used && roll > pick.roll))
                 pick = Pick{index, m, nearest, roll, markerUsedAt[m], walk};
         }
@@ -2387,6 +2676,10 @@ bool TryVent(const survival::Item& item, uint32_t now, const Viewer* viewers, un
     if (pick.spot == SIZE_MAX && winding.spot != SIZE_MAX) {
         pick = winding;
         ++run.refusals.ventWindingUsed;
+    }
+    if (pick.spot == SIZE_MAX && tooShort.spot != SIZE_MAX) {
+        pick = tooShort;
+        AheadCount(&AheadStats::ventShortUsed);
     }
     if (pick.spot == SIZE_MAX) return false;
     VentSpot& s = ventSpots[pick.spot];
@@ -2421,6 +2714,7 @@ bool TryVent(const survival::Item& item, uint32_t now, const Viewer* viewers, un
     ++s.made;
     if (armed && !applied) ++run.refusals.rebindMissed;
     const V3 at{marker.x, marker.y, marker.z};
+    if (cfg.spawnFromAhead) AheadSide(&AheadStats::ventChosenSide, pick.side.side);
     Track(actor, donor, true, at, now);
     tracked.back().spawner = s.pointer;
     tracked.back().marker = static_cast<int>(pick.marker);
@@ -2428,11 +2722,11 @@ bool TryVent(const survival::Item& item, uint32_t now, const Viewer* viewers, un
     tracked.back().super = item.super || SuperSkin(donor);
     if (Budget(run.spawnLines, cfg.logSpawnLines))
         Event("spawn #%u wave=%u family=%s skin=%s path=vent spawner=%s vent=%08X-%08X%s at (%.1f %.1f %.1f) donor=%08X-%08X actor=%08X nearest_viewer=%.1f m header=%s "
-              "rebind=%s(result %u) alive=%u",
+              "rebind=%s(result %u) alive=%u side=%s%s walk=%.1f",
               run.rc.spawned, run.wave, item.family.c_str(), PackageOf(donor) ? PackageOf(donor) : "?", s.row->name, marker.vent[0], marker.vent[1],
               marker.vent == s.row->vent ? " (its own)" : "", at.x, at.y, at.z, pool[donor].guid[0], pool[donor].guid[1], actor, pick.nearest,
               !redirect.written ? "NOT WRITTEN" : redirect.was == redirect.vent ? "already there" : "redirected", !armed ? "same_header" : applied ? "applied" : "MISSED",
-              bind, AliveCount());
+              bind, AliveCount(), cfg.spawnFromAhead ? survival_ahead::SideName(pick.side.side) : "off", pick.side.corner ? ",corner" : "", pick.walk);
     return true;
 }
 
@@ -2518,6 +2812,8 @@ void SearchStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     if (run.anchorIndex >= viewerCount) run.anchorIndex = 0;
     if (!viewers[run.anchorIndex].alive) { run.searching = false; return; }   // everybody down
     const Viewer& anchor = viewers[run.anchorIndex];
+    // the anchor's gate: a couple of walks per tick until it is known
+    const survival_ahead::Model* sides = AheadModel(run.anchorIndex, anchor.feet, now, 2);
     if (!run.searching) {
         run.searching = true;
         run.haveBest = false;
@@ -2525,6 +2821,8 @@ void SearchStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
         run.seeds.clear();
         run.seedNext = 0;
         ++run.refusals.searches;
+        // Spots on the walks through the gate first, when he stands in a pocket.
+        if (const std::vector<V3>* onward = AheadSeeds(run.anchorIndex, anchor.feet)) run.seeds.insert(run.seeds.end(), onward->begin(), onward->end());
         // Fresh rings around the player first: spots remembered from earlier
         // searches come last, or a run keeps reusing the area it started in.
         const float radii[] = {rules.minDistance + 2.0f, rules.idealDistance, rules.maxDistance - 1.5f};
@@ -2561,13 +2859,21 @@ void SearchStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     }
     V3 feet[8];
     for (unsigned i = 0; i < viewerCount && i < 8; ++i) feet[i] = viewers[i].feet;
+    const survival_ahead::Params sideParams = AheadParams();
+    const float minPath = cfg.spawnFromAhead ? survival_ahead::MinPathFor(relax, cfg.minPathMeters) : 0.0f;
+    // with a gate known only a spot through it ends the search early
+    const float goodEnough = 8.0f + (sides && sides->useful ? cfg.aheadBonus * 0.5f : 0.0f);
+    std::vector<V3> walk;
     for (unsigned step = 0; step < cfg.candidatesPerTick && run.seedNext < run.seeds.size(); ++step) {
         const V3 seed = run.seeds[run.seedNext++];
         V3 end;
         float length = 0.0f;
         survival::PointVerdict v = survival::PointVerdict::NoPath;
-        if (NavWalk(anchor.feet, seed, end, length))
+        if (NavPoints(anchor.feet, seed, walk)) {
+            end = walk.back();
+            length = survival::PathLength(walk.data(), walk.size());
             v = survival::CheckPoint(end, anchor.feet, feet, viewerCount < 8 ? viewerCount : 8, length, rules);
+        }
         if (v == survival::PointVerdict::Ok && ArenaHeights() == 2 && end.y - anchor.feet.y > survival::kSameFloor) v = survival::PointVerdict::OtherFloor;
         if (v == survival::PointVerdict::Ok && InArena()) {
             // the nav mesh runs on through the locked doors
@@ -2598,14 +2904,26 @@ void SearchStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
             if (run.goodSpots.size() < 24) run.goodSpots.push_back(end);
             else run.goodSpots[run.goodNext++ % 24] = end;   // the oldest gives way
         }
-        const float score = survival::ScorePoint(end, anchor.feet, anchor.forward, run.recent.data(), run.recent.size(), rules, rng.Unit());
-        if (score > run.bestScore) { run.bestScore = score; run.best = end; run.haveBest = true; }
-        if (score >= 8.0f) break;   // good enough, no need to look further
+        survival_ahead::Verdict side;
+        if (cfg.spawnFromAhead) {
+            // a short walk to an unseen spot is just around the corner
+            if (length < minPath) { AheadCount(&AheadStats::shortPath); continue; }
+            side = survival_ahead::Classify(walk.data(), walk.size(), sides ? *sides : survival_ahead::Model{}, sideParams);
+            AheadCount(&AheadStats::scored);
+            AheadSide(&AheadStats::side, side.side);
+            if (side.corner) AheadCount(&AheadStats::corner);
+        }
+        const float score = survival::ScorePoint(end, anchor.feet, anchor.forward, run.recent.data(), run.recent.size(), rules, rng.Unit()) + side.adjust;
+        if (score > run.bestScore) { run.bestScore = score; run.best = end; run.haveBest = true; run.bestSide = side; }
+        if (score >= goodEnough) break;   // good enough, no need to look further
     }
-    if (run.haveBest && (run.bestScore >= 8.0f || run.seedNext >= run.seeds.size())) {
+    if (run.haveBest && (run.bestScore >= goodEnough || run.seedNext >= run.seeds.size())) {
         run.searching = false;
         run.haveReady = true;
         run.ready = run.best;
+        run.readySide = run.bestSide;
+        run.readyScore = run.bestScore;
+        run.readyUseful = sides && sides->useful;
         run.readyAt = now;
     } else if (run.seedNext >= run.seeds.size()) {
         run.searching = false;
@@ -2613,6 +2931,25 @@ void SearchStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     }
 }
 
+// A pack follower's spot beside its head (27.11., stream: enemies born inside walls). The wall
+// rays alone pass a spot that is already inside a wall or behind it, since a ray leaving solid
+// geometry hits nothing; the spot must also see the head and lie on the nav mesh next to it.
+volatile LONG followerRefused = 0;
+bool FollowerSpot(const V3& head, V3& spot) {
+    const V3 wanted = spot;
+    V3 snapped;
+    float length = 0.0f;
+    const bool ok = Clear({head.x, head.y + 0.9f, head.z}, {spot.x, spot.y + 0.9f, spot.z}, 0) && KeepOffWalls(spot) &&
+                    Clear({head.x, head.y + 0.9f, head.z}, {spot.x, spot.y + 0.9f, spot.z}, 0) && NavWalk(head, spot, snapped, length) &&
+                    survival::Distance(snapped, spot) <= 0.6f && length <= 4.0f && std::fabs(snapped.y - head.y) <= 1.5f;
+    if (!ok) {
+        spot = wanted;
+        InterlockedIncrement(&followerRefused);
+        return false;
+    }
+    spot = snapped;
+    return true;
+}
 bool TryDirect(const survival::Item& item, uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     if (!run.directSince) run.directSince = now ? now : 1;
     if (!viewerCount) return false;
@@ -2620,7 +2957,7 @@ bool TryDirect(const survival::Item& item, uint32_t now, const Viewer* viewers, 
     const bool follower = !item.groupHead && run.packDirect && now - run.packAt < 3000;
     if (follower) {
         spot = survival::PackOffset(run.packHead, ++run.packIndex);
-        if (!KeepOffWalls(spot)) spot = run.packHead;   // no room beside the head: on it, as before the offsets
+        if (!FollowerSpot(run.packHead, spot)) spot = run.packHead;   // no room beside the head: on it, as before the offsets
     } else {
         if (run.haveReady && now - run.readyAt > 2000) run.haveReady = false;   // the players moved on
         if (!run.haveReady) { SearchStep(now, viewers, viewerCount); if (!run.haveReady) return false; }
@@ -2656,26 +2993,34 @@ bool TryDirect(const survival::Item& item, uint32_t now, const Viewer* viewers, 
     uint32_t actor = 0;
     unsigned status = 0, bind = 0;
     bool armed = false, applied = false;
-    DividerPlacement placement;
-    const bool placeDivider = run.placeDividersAtBirth && item.family == "DividerCore" && dividerLocationHook;
-    if (placeDivider) {
+    BirthPlacement placement;
+    // Created on the spot itself (BirthPlacement=1; Dividers on MP maps always): the engine
+    // target's matrix only shaped the ones placed afterwards.
+    const bool placeAtBirth = birthLocationHook && (cfg.birthPlacement || (run.placeDividersAtBirth && item.family == "DividerCore"));
+    placement.spawner = spawner;
+    placement.replace = placeAtBirth;
+    {
         const double yaw = rule.yaw * 3.14159265358979 / 180.0;
         placement.matrix[0] = placement.matrix[10] = static_cast<float>(std::cos(yaw));
         placement.matrix[8] = static_cast<float>(std::sin(yaw));
         placement.matrix[2] = -placement.matrix[8];
         placement.matrix[5] = placement.matrix[15] = 1.0f;
         std::copy_n(rule.position, 3, placement.matrix + 12);
-        placement.spawner = spawner;
     }
-    auto* previousPlacement = dividerPlacement;
-    dividerPlacement = placeDivider ? &placement : nullptr;
+    auto* previousPlacement = birthPlacement;
+    birthPlacement = &placement;
     const Drive result = DriveOne(spawner, rule, donor, nullptr, actor, status, armed, applied, bind);
-    dividerPlacement = previousPlacement;
-    if (placeDivider && result != Drive::Busy && Budget(run.dividerPlacementLines, 40)) {
+    birthPlacement = previousPlacement;
+    if (placeAtBirth && result == Drive::Made) {
+        InterlockedIncrement(&birthsTried);
+        if (placement.frame) InterlockedIncrement(&birthsPacket);
+        if (placement.locationApplied) InterlockedIncrement(&birthsLocation);
+    }
+    if (placeAtBirth && result != Drive::Busy && Budget(run.birthLines, 40)) {
         V3 actual{};
         const bool read = actor && ReadV3(actor + kEntityPos, actual);
-        Event("Divider birth wave=%u actor=%08X engine=%08X drive=%u packet=%d location=%d target=(%.1f %.1f %.1f) measured=%d (%.1f %.1f %.1f)",
-              run.wave, actor, static_cast<unsigned>(spawner), static_cast<unsigned>(result), placement.frame != 0,
+        Event("birth %s wave=%u actor=%08X engine=%08X drive=%u packet=%d location=%d target=(%.1f %.1f %.1f) measured=%d (%.1f %.1f %.1f)",
+              item.family.c_str(), run.wave, actor, static_cast<unsigned>(spawner), static_cast<unsigned>(result), placement.frame != 0,
               placement.locationApplied, spot.x, spot.y, spot.z, read, actual.x, actual.y, actual.z);
     }
     Guid engineGuid{};
@@ -2721,6 +3066,13 @@ bool TryDirect(const survival::Item& item, uint32_t now, const Viewer* viewers, 
     if (engine) ++engine->made;
     NoteEngineMade(spawner);
     run.haveReady = false;
+    if (!follower && cfg.spawnFromAhead) {
+        AheadCount(&AheadStats::chosen);
+        AheadSide(&AheadStats::chosenSide, run.readySide.side);
+        if (run.readySide.corner) AheadCount(&AheadStats::chosenCorner);
+        // a relaxed search, or a spot off the way onward although a gate was known
+        if (RelaxLevel(now) > 0 || (run.readyUseful && run.readySide.side != survival_ahead::Side::Onward)) AheadCount(&AheadStats::fallback);
+    }
     if (item.groupHead) { run.packHead = spot; run.packIndex = 0; run.packAt = now; run.packDirect = item.group > 1; }
     run.recent.push_back(spot);
     if (run.recent.size() > 6) run.recent.erase(run.recent.begin());
@@ -2728,15 +3080,20 @@ bool TryDirect(const survival::Item& item, uint32_t now, const Viewer* viewers, 
     tracked.back().engine = spawner;
     tracked.back().spawner = spawner;
     tracked.back().super = item.super || SuperSkin(donor);
+    tracked.back().birth = !placeAtBirth ? 0 : placement.locationApplied ? 3 : placement.frame ? 2 : 1;
+    tracked.back().haveEngineSpot = placement.haveOrigin;
+    if (placement.haveOrigin) tracked.back().engineSpot = V3{placement.origin[0], placement.origin[1], placement.origin[2]};
     float nearest = 1e9f;
     for (unsigned i = 0; i < viewerCount; ++i) nearest = std::min(nearest, survival::Distance(spot, viewers[i].feet));
     if (Budget(run.spawnLines, cfg.logSpawnLines))
         Event("spawn #%u wave=%u family=%s skin=%s path=direct%s donor=%08X-%08X actor=%08X at (%.1f %.1f %.1f) from_player=%.1f m dy=%+.1f (%s floor) nearest_viewer=%.1f m viewers=%u los=blocked "
-              "engine=%08X-%08X%s%s alive=%u relax=%u anchor=%u",
+"engine=%08X-%08X%s%s alive=%u relax=%u anchor=%u side=%s%s score=%.1f birth=%s",
               run.rc.spawned, run.wave, item.family.c_str(), PackageOf(donor) ? PackageOf(donor) : "?", follower ? " (pack)" : "", pool[donor].guid[0], pool[donor].guid[1], actor, spot.x, spot.y, spot.z,
               survival::Distance(spot, viewers[0].feet), spot.y - viewers[0].feet.y,
               std::fabs(spot.y - viewers[0].feet.y) > survival::kSameFloor ? "other" : "same", nearest, viewerCount, engineGuid[0], engineGuid[1], engine ? "" : " (area rule picker)",
-              !InArena() ? "" : EngineInsideArena(spawner) ? " inside the arena" : " OUTSIDE the arena", AliveCount(), RelaxLevel(now), run.anchorIndex);
+              !InArena() ? "" : EngineInsideArena(spawner) ? " inside the arena" : " OUTSIDE the arena", AliveCount(), RelaxLevel(now), run.anchorIndex,
+              follower ? "pack" : survival_ahead::SideName(run.readySide.side), !follower && run.readySide.corner ? ",corner" : "", follower ? 0.0f : run.readyScore,
+              BirthName(tracked.back().birth));
     return true;
 }
 
@@ -2784,6 +3141,7 @@ void RecoverVent(uint32_t now) {
         break;
     }
 }
+volatile LONG packVentMade = 0, packDirectAfterWait = 0;
 void SpawnStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     if (run.next >= run.queue.size()) return;
     if (now - run.waveAt < cfg.waveStartDelayMs) return;
@@ -2836,13 +3194,21 @@ void SpawnStep(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
         run.queue[run.next].family = "Zombie";
         return;
     }
-    const bool ventWanted = ventsOnly ? hasVent && VentPathOn() : survival::WantsVent(item.path, hasVent, VentPathOn(), cfg.ventSharePercent, rng.Unit());
+    // a pack waits up to VentWaitMs for a vent before it comes direct (28.11. mp_gov: direct
+    // pack boys were held on their engine's spot in a wall, vent packs always came out right)
+    const bool packVent = !ventsOnly && survival_ahead::PrefersVent(item.family, cfg.packVents, hasVent, VentPathOn());
+    const bool ventWanted = packVent || (ventsOnly ? hasVent && VentPathOn() : survival::WantsVent(item.path, hasVent, VentPathOn(), cfg.ventSharePercent, rng.Unit()));
     bool made = false;
-    const bool ventTried = ventWanted && (item.groupHead || ventsOnly);
+    const bool ventTried = ventWanted && (item.groupHead || ventsOnly || packVent);
     if (ventTried) made = TryVent(item, now, viewers, viewerCount);
-    const bool mayDirect = !ventsOnly && (item.path != survival::Path::Vent || !hasVent || now - run.itemSince >= cfg.ventWaitMs);
+    if (made && packVent) InterlockedIncrement(&packVentMade);
+    const bool mayDirect = !ventsOnly && (item.path != survival::Path::Vent || !hasVent || now - run.itemSince >= cfg.ventWaitMs) &&
+                           (!packVent || now - run.itemSince >= cfg.ventWaitMs);
     const unsigned directHopeless = run.refusals.noDonor + run.refusals.noEngine;
-    if (!made && mayDirect) made = TryDirect(item, now, viewers, viewerCount);
+    if (!made && mayDirect) {
+        made = TryDirect(item, now, viewers, viewerCount);
+        if (made && packVent) InterlockedIncrement(&packDirectAfterWait);
+    }
     // no direct donor or engine: the vents are the only way in (17.10., Stalker Room)
     if (!made && !ventTried && hasVent && VentPathOn() && run.refusals.noDonor + run.refusals.noEngine != directHopeless) {
         ++run.ventFallbacks;
@@ -3042,6 +3408,14 @@ void RestoreCharging() {
             ++left;
     }
     if (!chargeEdits.empty()) Event("charge templates restored=%u left=%u (left: packet gone or changed since)", restored, left);
+    unsigned rangedBack = 0;
+    for (const auto& e : rangedEdits) {
+        float chance = 0.0f;
+        if (Writable(e.packet + kRangedChance, 4) && Read(e.packet + kRangedChance, &chance, 4) && chance == e.newChance && WriteBytes(e.packet + kRangedChance, &e.oldChance, 4))
+            ++rangedBack;
+    }
+    if (!rangedEdits.empty()) Event("puker spit templates restored=%u of %zu", rangedBack, rangedEdits.size());
+    rangedEdits.clear();
     chargeEdits.clear();
     chargePackets.clear();
     ReleaseSRWLockExclusive(&chargeLock);
@@ -3114,6 +3488,30 @@ void AwareTemplate(const Tracked& t, uint32_t attr) {
               t.donor[0], t.donor[1], attr, groups[0], groups[1], groups[2], groups[3], atSpawn, span, std::sqrt(trackSq > 0 ? trackSq : 0.0f),
               std::sqrt(alwaysSq > 0 ? alwaysSq : 0.0f), result, range,
               std::strcmp(range, "raised") == 0 ? (" to " + std::to_string(static_cast<int>(wantM)) + " m").c_str() : "");
+}
+// Puker templates without RangedAttackChance (attributes +0x168, class default 0 from CadaverousNPC::
+// Attributes 0x0106A927): CadaverousMainSM's ranged transition (0x00FFD73B) rolls against it, so
+// such a Puker never spits. The pool's plain puker (9942C5A3, from npcs_trauma) and the trauma
+// ceiling vent donor are three of the 111 retail Puker templates without it; the other 108 author
+// 0.25, which they get here when their ranged distance band (+0x188) is set. Put back at run end.
+constexpr float kRetailRangedChance = 0.25f;
+volatile LONG pukerSpitFixed = 0;
+void RangedTemplate(const Tracked& t) {
+    if (t.vtable != base + kPukerVtable || InterlockedCompareExchange(&levelEndingAsked, 0, 0)) return;
+    uint32_t packet = 0;
+    float chance = -1.0f, maxDistance = 0.0f;
+    if (!Read(t.actor + 0x0C, &packet, 4) || !packet || !Read(packet + kRangedChance, &chance, 4) || !Read(packet + kRangedMax, &maxDistance, 4)) return;
+    if (chance != 0.0f || !(maxDistance > 0.0f) || !std::isfinite(maxDistance)) return;
+    AcquireSRWLockExclusive(&chargeLock);
+    bool known = false;
+    for (const auto& e : rangedEdits) known = known || e.packet == packet;
+    const bool ok = !known && WriteBytes(packet + kRangedChance, &kRetailRangedChance, 4);
+    if (ok) rangedEdits.push_back(RangedEdit{packet, chance, kRetailRangedChance});
+    ReleaseSRWLockExclusive(&chargeLock);
+    if (!ok) return;
+    InterlockedIncrement(&pukerSpitFixed);
+    if (Budget(awareLines, 64))
+        Event("puker spit template donor=%08X-%08X packet=%08X ranged chance 0 -> %.2f (max distance %.0f m)", t.donor[0], t.donor[1], packet, kRetailRangedChance, maxDistance);
 }
 // Zombie templates: run whenever they may, also off the target's screen.
 void ChargeTemplate(const Tracked& t) {
@@ -3207,6 +3605,7 @@ void Awareness(Tracked& t, uint32_t now) {
     uint32_t attr = 0;
     if (Read(comp + kAwAttr, &attr, 4) && attr && awarePackets.insert(attr).second) AwareTemplate(t, attr);
     ChargeTemplate(t);
+    RangedTemplate(t);
     if (!t.playDeadChecked && cfg.noPlayDead && playDeadReady) {
         t.playDeadChecked = true;
         bool wasOn = false;
@@ -3382,6 +3781,45 @@ void NavReport(const Tracked& t, const V3& at, const Viewer* viewers, unsigned v
         Event("nav %s actor=%08X at (%.1f %.1f %.1f): the walk toward the player at (%.1f %.1f %.1f) ends at (%.1f %.1f %.1f), %.1f m short (%d points)%s",
               t.family.c_str(), t.actor, at.x, at.y, at.z, f.x, f.y, f.z, end[0], end[1], end[2], shortBy, n, shortBy > 2.0f ? ": a gap in the mesh" : "");
 }
+volatile LONG misplacedInWall = 0, misplacedHeld = 0, misplacedLate = 0;
+// A direct one placed again goes by the scripts' character warp (ScriptTeleport, shared with the extras).
+bool TeleportActor(uint32_t actor, const V3& at, float yawDegrees) {
+    alignas(16) float matrix[16]{};
+    const double yaw = yawDegrees * 3.14159265358979 / 180.0;
+    matrix[0] = matrix[10] = static_cast<float>(std::cos(yaw));
+    matrix[8] = static_cast<float>(std::sin(yaw));
+    matrix[2] = -matrix[8];
+    matrix[5] = matrix[15] = 1.0f;
+    matrix[12] = at.x;
+    matrix[13] = at.y + 0.1f;
+    matrix[14] = at.z;
+    return HealthOf(actor) > 0.0f && ScriptTeleport(actor, matrix);
+}
+
+// Where each direct one stood 0.1, 0.5, 1 and 3 s after its spawn, read every frame of a wave
+// until it is 3 s old; one line per spawn (bounded) and the held/moved counts per birth kind.
+const uint32_t kTraceMs[4] = {100, 500, 1000, 3000};
+void SamplePlacement(uint32_t now) {
+    for (auto& t : tracked) {
+        if (!t.actor || t.vent || t.traced >= 4 || now - t.watch.bornAt < kTraceMs[t.traced]) continue;
+        uint32_t vtable = 0;
+        if (!Read(t.actor, &vtable, 4) || vtable != t.vtable || !ReadV3(t.actor + kEntityPos, t.trace[t.traced])) { t.traced = 4; continue; }
+        if (++t.traced < 4) continue;
+        // held: still within 3 m of its spot half a second in (a slasher runs about 2.5 m in that time)
+        const bool held = survival::Distance(t.trace[1], t.spawnedAt) <= 3.0f;
+        InterlockedIncrement(t.birth >= 2 ? (held ? &birthsHeld : &birthsMoved) : (held ? &placedHeld : &placedMoved));
+        if (!Budget(run.traceLines, 60)) continue;
+        char spot[96] = "unknown";
+        if (t.haveEngineSpot)
+            std::snprintf(spot, sizeof(spot), "(%.1f %.1f %.1f), at 0.5 s %.1f m from it", t.engineSpot.x, t.engineSpot.y, t.engineSpot.z,
+                          survival::Distance(t.trace[1], t.engineSpot));
+        Event("placement trace actor=%08X family=%s birth=%s asked=(%.1f %.1f %.1f) 0.1s=(%.1f %.1f %.1f) 0.5s=(%.1f %.1f %.1f) 1s=(%.1f %.1f %.1f) "
+              "3s=(%.1f %.1f %.1f) -> %s; placed again %u time(s); engine target spot %s",
+              t.actor, t.family.c_str(), BirthName(t.birth), t.spawnedAt.x, t.spawnedAt.y, t.spawnedAt.z, t.trace[0].x, t.trace[0].y, t.trace[0].z,
+              t.trace[1].x, t.trace[1].y, t.trace[1].z, t.trace[2].x, t.trace[2].y, t.trace[2].z, t.trace[3].x, t.trace[3].y, t.trace[3].z,
+              held ? "held" : "MOVED", t.replaced, spot);
+    }
+}
 void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
     auto reader = [](uint32_t address, void* output, size_t size) { return Read(address, output, size); };
     unsigned kills = 0;
@@ -3408,7 +3846,7 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
         const float health = HealthOf(t.actor);
         if (dead || (health >= 0.0f && health <= 0.0f && machines)) {
             if (run.placeDividersAtBirth && !t.vent && t.family == "DividerCore" && now - t.watch.bornAt < 3000 &&
-                Budget(run.dividerPlacementLines, 40)) {
+                Budget(run.birthLines, 40)) {
                 V3 end{};
                 const bool measured = ReadV3(t.actor + kEntityPos, end);
                 Event("Divider early death actor=%08X age_ms=%u measured=%d at=(%.1f %.1f %.1f) target_gap_m=%.1f watchdog=%d",
@@ -3482,7 +3920,10 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
                 rule.position[0] = t.spawnedAt.x;
                 rule.position[1] = t.spawnedAt.y + 0.1f;
                 rule.position[2] = t.spawnedAt.z;
-                const bool ok = ApplyPlacement(t.actor, rule);
+                // the scripts' warp first: it also resets the movement state, not only the matrices
+                const bool warped = TeleportActor(t.actor, t.spawnedAt, viewerCount ? survival::FacingYaw(t.spawnedAt, viewers[0].feet) : 0.0f);
+                const bool ok = warped || ApplyPlacement(t.actor, rule);
+                InterlockedIncrement(warped ? &teleportsRetail : &teleportsFallback);
                 ++t.replaced;
                 InterlockedIncrement(&replacedSpawns);
                 const bool counts = !InArena() || outside;
@@ -3490,9 +3931,10 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
                 const bool avoid = misplaced == 2;
                 if (avoid) avoidedEngines.push_back(t.engine);
                 if (Budget(run.spawnLines, cfg.logSpawnLines))
-                    Event("enemy %08X stood %.1f m from its spot %lu ms after the spawn, at (%.1f %.1f %.1f)%s: placed again %s (engine %08X%s)", t.actor, off,
+                    Event("enemy %08X stood %.1f m from its spot %lu ms after the spawn, at (%.1f %.1f %.1f)%s: placed again %s by %s (engine %08X%s; birth=%s%s)", t.actor, off,
                           static_cast<unsigned long>(now - t.watch.bornAt), pos.x, pos.y, pos.z, !InArena() ? "" : outside ? " OUTSIDE the arena" : " inside the arena",
-                          ok ? "ok" : "FAILED", static_cast<unsigned>(t.engine), avoid ? ", which did it twice: not used again this run" : "");
+                          ok ? "ok" : "FAILED", warped ? "teleport" : "matrix", static_cast<unsigned>(t.engine), avoid ? ", which did it twice: not used again this run" : "",
+                          BirthName(t.birth), t.haveEngineSpot && survival::Distance(pos, t.engineSpot) <= 3.0f ? ", on the engine target's spot" : "");
                 const V3 stoodAt = pos;
                 if (ok) pos = t.spawnedAt;
                 // In an arena an enemy still outside it at the last check stands behind a
@@ -3505,7 +3947,17 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
                 for (unsigned i = 0; i < viewerCount; ++i)
                     if (viewers[i].alive) nearestHere = std::min(nearestHere, survival::Distance(stoodAt, viewers[i].feet));
                 const bool heldAway = !InArena() && nearestHere > 12.0f;
-                if ((outside || heldAway) && t.placeChecks == 4 && t.replaced >= 2 && !t.unkillable && !t.killSent && killReady) {
+                // 28.11. mp_gov: pack boys held 24-59 m off, one in a wall 20 m from the players until the
+                // frozen watchdog took it 28 s later. Off the nav mesh, or put back twice and out of
+                // sight, it goes at the last check wherever the players are.
+                bool heldWrong = false, inWall = false;
+                if (cfg.misplacedRequeue && t.placeChecks == 4 && !outside && !heldAway) {
+                    inWall = OffMesh(stoodAt, viewers, viewerCount);
+                    unsigned by = 0;
+                    heldWrong = survival_ahead::Misplaced(off, reach, inWall, t.replaced) && (inWall || !Seen(stoodAt, viewers, viewerCount, by));
+                    if (heldWrong) InterlockedIncrement(inWall ? &misplacedInWall : &misplacedHeld);
+                }
+                if ((((outside || heldAway) && t.replaced >= 2) || heldWrong) && t.placeChecks == 4 && !t.unkillable && !t.killSent && killReady) {
                     survival::Item again;
                     again.family = again.asked = t.family;
                     // Through a vent when it has one: the next direct spawn met the same fate
@@ -3517,13 +3969,34 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
                     ++run.total;
                     ++run.requeued;
                     KillActor(t, outside ? "outside the arena after four placements, queued again"
-                                         : "held on its engine's spot after four placements with nobody near, queued again",
+                                 : heldAway ? "held on its engine's spot after four placements with nobody near, queued again"
+                                 : inWall ? "held off the nav mesh (in a wall) after its placements, queued again"
+                                          : "held far from its spot after its placements, out of sight, queued again",
                               survival::Fate::WrittenOff, now);
                 }
             }
         }
         if (!t.sawFirstPos && now - t.watch.bornAt >= 3000) {
             t.sawFirstPos = true;
+            // a direct one its engine moved and that now stands off the nav mesh is in a wall (Lurkers cling to walls)
+            const float off = survival::Distance(pos, t.spawnedAt);
+            if (cfg.misplacedRequeue && !t.vent && t.replaced && off > 5.0f && !t.unkillable && !t.killSent && killReady && !run.versus &&
+                _stricmp(t.family.c_str(), "Lurker") != 0 && OffMesh(pos, viewers, viewerCount)) {
+                InterlockedIncrement(&misplacedLate);
+                survival::Item again;
+                again.family = again.asked = t.family;
+                const bool byVent = ItemHasVent(again) && VentPathOn();
+                again.path = byVent ? survival::Path::Vent : survival::Path::Direct;
+                if (byVent) InterlockedIncrement(&requeuedToVent);
+                run.queue.push_back(again);
+                ++run.total;
+                ++run.requeued;
+                if (Budget(run.spawnLines, cfg.logSpawnLines))
+                    Event("enemy %08X (%s, direct) 3 s after its spawn at (%.1f %.1f %.1f), %.1f m from its spot and off the nav mesh: queued again%s", t.actor,
+                          t.family.c_str(), pos.x, pos.y, pos.z, off, byVent ? " for a vent" : "");
+                KillActor(t, "off the nav mesh 3 s after its spawn, far from its spot, queued again", survival::Fate::WrittenOff, now);
+                continue;
+            }
             if (Budget(run.spawnLines, cfg.logSpawnLines))
                 Event("enemy %08X (%s, %s) 3 s after its spawn at (%.1f %.1f %.1f), %.1f m from where it was asked, machines=%u in_vent=%d health=%.0f", t.actor,
                       t.family.c_str(), t.vent ? "vent" : "direct", pos.x, pos.y, pos.z, survival::Distance(pos, t.spawnedAt), machines, inVent ? 1 : 0, health);
@@ -3540,7 +4013,36 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
                 Event("target lost actor=%08X family=%s age=%lus nearest player %.1f m (loss %u)", t.actor, t.family.c_str(),
                       static_cast<unsigned long>((now - t.watch.bornAt) / 1000), nearest < 1e8f ? nearest : -1.0f, t.losses);
         }
-        if (t.unkillable) continue;   // the Ubermorph roams; it never holds a wave up
+        if (t.unkillable) {   // the Ubermorph roams; it never holds a wave up
+            // 27.11., stream: after killing a player it stood frozen in the last frame of the kill
+            // until a partner shot it. Standing 3 s with no living player within 4 m, it gets a hit
+            // of 1 through the engine's damage path (as the turret's), at most every 10 s, three times.
+            survival::NoteMoved(t.watch, pos.x, pos.y, pos.z, now);
+            const uint32_t still = t.watch.movedAt ? now - t.watch.movedAt : 0;
+            if (still < 3000) {
+                t.stillLogged = false;
+                t.pokes = 0;
+            } else if (cfg.ubermorphPoke && t.pokes < 3 && now - t.pokeAt >= 10000 && nearestLiving > 4.0f && nearestLiving < 60.0f && health > 0.0f) {
+                t.pokeAt = now ? now : 1;
+                ++t.pokes;
+                auto readMem = [](uint32_t address, void* out, size_t size) { return Read(address, out, size); };
+                const auto fight = ds2::engaged::Check(t.actor, base, 40.0f, readMem);
+                unsigned closest = 0;
+                for (unsigned i = 1; i < viewerCount; ++i)
+                    if (viewers[i].alive && (!viewers[closest].alive || survival::Distance(pos, viewers[i].feet) < survival::Distance(pos, viewers[closest].feet))) closest = i;
+                const int result = PokeUbermorph(t.actor, viewers[closest].alive ? viewers[closest].entity : 0, pos, viewers[closest].eye);
+                InterlockedIncrement(result ? &uberPokeFaults : &uberPokes);
+                Event("ubermorph %08X stood still for %lus at (%.1f %.1f %.1f): poke %u %s (nearest living player %.1f m, fight=%s coordinator=%08X health=%.0f)",
+                      t.actor, static_cast<unsigned long>(still / 1000), pos.x, pos.y, pos.z, t.pokes,
+                      result < 0 ? "skipped, damage path not verified" : result ? "FAULTED" : "sent",
+                      nearestLiving, fight.Engaged() ? ds2::engaged::ReasonName(fight.reason) : "none", fight.coordinator, health);
+            } else if (!t.stillLogged && still >= 40000 && nearestLiving < 40.0f && Budget(run.spawnLines, cfg.logSpawnLines)) {
+                t.stillLogged = true;
+                Event("ubermorph %08X still stands after %u poke(s), %lus, nearest living player %.1f m", t.actor, t.pokes,
+                      static_cast<unsigned long>(still / 1000), nearestLiving);
+            }
+            continue;
+        }
         if (t.killSent) {
             if (now - t.killAt > 6000) Retire(t, survival::Fate::WrittenOff, now);   // the kill did nothing
             continue;
@@ -3549,7 +4051,13 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
         // player within the engage range kept its progress fresh): not a metre moved for
         // FrozenSeconds, it is taken away and its item queued again.
         survival::NoteMoved(t.watch, pos.x, pos.y, pos.z, now);
-        if (survival::Frozen(t.watch, now, inVent, cfg) && !survival::HoldsStill(t.family.c_str()) && !run.versus && run.state == State::Wave &&
+        // A Puker or Stalker stands still on purpose; one that does so off the nav mesh is inside a
+        // wall (27.11., stream: the wave's last two in a wall) and goes after twice FrozenSeconds.
+        const bool holdsStill = survival::HoldsStill(t.family.c_str());
+        const bool stillOffMesh = holdsStill && _stricmp(t.family.c_str(), "Lurker") != 0 && t.watch.movedAt &&
+                                  now - t.watch.movedAt >= cfg.frozenS * 2000u &&
+                                  (now - t.meshCheckAt < 2000 ? t.offMesh : (t.meshCheckAt = now, t.offMesh = OffMesh(pos, viewers, viewerCount)));
+        if (survival::Frozen(t.watch, now, inVent, cfg) && (!holdsStill || stillOffMesh) && !run.versus && run.state == State::Wave &&
             killReady && kills < 3 && !inFight("frozen")) {
             ++kills;
             survival::Item again;
@@ -3559,7 +4067,9 @@ void PollTracked(uint32_t now, const Viewer* viewers, unsigned viewerCount) {
             ++run.total;
             InterlockedIncrement(&frozenKills);
             char why[160];
-            std::snprintf(why, sizeof(why), "frozen: within 1 m of (%.1f %.1f %.1f) for %lus, %.0f m from the nearest player, engaged=%d, queued again",
+            if (stillOffMesh) InterlockedIncrement(&offMeshKills);
+            std::snprintf(why, sizeof(why), "frozen%s: within 1 m of (%.1f %.1f %.1f) for %lus, %.0f m from the nearest player, engaged=%d, queued again",
+                          stillOffMesh ? " off the nav mesh" : "",
                           t.watch.stillAt[0], t.watch.stillAt[1], t.watch.stillAt[2], static_cast<unsigned long>((now - t.watch.movedAt) / 1000),
                           nearestLiving, t.watch.engaged ? 1 : 0);
             NoteVentFailure(t);
@@ -4647,6 +5157,8 @@ void EndWave(uint32_t now, const Viewer* viewers, unsigned viewerCount, const ch
     Event("    vent reach: walks=%ld cut_off=%ld no_answer=%ld", InterlockedCompareExchange(&reachWalks, 0, 0),
           InterlockedCompareExchange(&reachCut, 0, 0), InterlockedCompareExchange(&reachUnknown, 0, 0));
     AwareWaveLine();
+    AheadLine("this wave", aheadWave);
+    aheadWave = AheadStats{};
     Event("    vent redirect: written=%ld already_there=%ld failed=%ld | arrivals at the chosen vent=%ld at the spawner's own=%ld elsewhere=%ld",
           InterlockedCompareExchange(&ventRedirectsWritten, 0, 0), InterlockedCompareExchange(&ventRedirectsSame, 0, 0),
           InterlockedCompareExchange(&ventRedirectFailures, 0, 0), InterlockedCompareExchange(&arrivalsAtChosen, 0, 0),
@@ -4964,7 +5476,8 @@ void CapPickups(uint32_t sim, const Viewer* viewers, unsigned viewerCount) {
     unsigned over = n - cfg.maxPickups, faded = 0, kept = 0;
     for (unsigned i = 0; i < n && over && faded < 8; ++i) {
         const Record& p = live[i];
-        if (sim - p.simAt < cfg.pickupMinAgeS * 1000u || CapsuleItem(p.entity)) { ++kept; continue; }
+        // a KeyItem is an objective item dropped by a dead carrier: never faded
+        if (sim - p.simAt < cfg.pickupMinAgeS * 1000u || CapsuleItem(p.entity) || p.vtable == base + 0x174EAC0) { ++kept; continue; }
         float at[3]{};
         if (!hard && Read(p.entity + kEntityPos, at, sizeof(at)) && NearestViewer(at, viewers, viewerCount) < cfg.pickupKeepRadius) { ++kept; continue; }
         uint32_t fn = 0;
@@ -5449,6 +5962,7 @@ void TickInner(uint32_t now) {
     }
     case State::Wave: {
         RecoverVent(now);
+        SamplePlacement(now);
         if (run.versus) { VersusTick(now, viewers, viewerCount); return; }
         if (run.mercs) { MercsTick(now, viewers, viewerCount); return; }
         if (run.objective) { ObjectiveTick(now, viewers, viewerCount); return; }
@@ -5481,6 +5995,7 @@ void TickInner(uint32_t now) {
         return;
     }
     case State::Intermission: {
+        SamplePlacement(now);
         if (now - run.lastPoll >= 500) { run.lastPoll = now; PollTracked(now, viewers, viewerCount); LogVentGates(); }
         const uint32_t remaining = static_cast<int32_t>(run.pauseUntil - now) > 0 ? (run.pauseUntil - now + 999) / 1000 : 0;
         if ((remaining == 10 && run.countdownShown != 10) || (remaining == 5 && run.countdownShown != 5)) {
@@ -5670,6 +6185,10 @@ void Install(FILE* log, const std::string& directory) {
                  cfg.ventMaxAbove, cfg.ventMustReach ? 1 : 0, cfg.catchUpMeters, cfg.catchUpMetersFour, cfg.catchUpMs / 1000u, cfg.ventCrossFamily ? 1 : 0, cfg.ventIgnoreFamilyOff ? 1 : 0, cfg.stuckS, cfg.ventStuckS, cfg.inertS, cfg.engageMeters, cfg.timedEndKill ? 1 : 0, cfg.superVariants ? 1 : 0,
                  cfg.navReserveKiB, cfg.rewardAmmoPerGun, cfg.rewardMedPacks, cfg.rewardMedSize, cfg.rewardCredits, cfg.rewardStasis, cfg.endlessFrom,
                  cfg.endlessTo, cfg.endlessGrowthPercent, cfg.bossEvery, cfg.waves.size(), cfg.notices ? 1 : 0);
+    std::fprintf(log, "survival spawn sides SpawnFromAhead=%d ahead_bonus=%.1f pocket_penalty=%.1f corner_penalty=%.1f corner_path_m=%.1f min_path_m=%.1f "
+                      "vent_min_path_m=%.1f ahead_share=%u%% pack_vents=%d misplaced_requeue=%d birth_placement=%d\n",
+                 cfg.spawnFromAhead ? 1 : 0, cfg.aheadBonus, cfg.pocketPenalty, cfg.cornerPenalty, cfg.cornerPathMeters, cfg.minPathMeters, cfg.ventMinPathMeters,
+                 cfg.aheadSharePercent, cfg.packVents ? 1 : 0, cfg.misplacedRequeue ? 1 : 0, cfg.birthPlacement ? 1 : 0);
     for (size_t i = 0; i < cfg.waves.size(); ++i) {
         std::string line;
         for (const auto& e : cfg.waves[i].entries)
@@ -5715,15 +6234,12 @@ void Install(FILE* log, const std::string& directory) {
     if (!spawnerCtorHook) missing += " FuncSpawn registry hook;";
     if (!moreEnemiesHook) missing += " spawn multiplier hook (DriveForcedSpawn);";
     if (!required) missing += " a required engine signature;";
-    const unsigned char chooseLocation[] = {0x83,0xC5,0x58,0x8B,0xCD,0xE8,0x2B,0x61,0x53,0xFF};
-    const unsigned char applyLocation[] = {0x8B,0x06,0x8B,0x50,0x2C,0x55,0x8B,0xCE,0xFF,0xD2,0x56,0xE8,0x84,0xBA,0x9A,0xFF,
-        0x83,0xC4,0x04,0x85,0xC0,0x74,0x52,0x55,0x8B,0xC8,0xE8,0x35,0x7A,0x0A,0x00,0xEB,0x48};
-    unsigned char actual[sizeof(applyLocation)]{};
-    const bool locationMatches = Read(base + 0xACB330, actual, sizeof(chooseLocation)) && !std::memcmp(actual, chooseLocation, sizeof(chooseLocation)) &&
-        Read(base + 0xACB36C, actual, sizeof(applyLocation)) && !std::memcmp(actual, applyLocation, sizeof(applyLocation));
-    if (missing.empty() && locationMatches)
-        dividerLocationHook = safetyhook::create_mid(reinterpret_cast<void*>(base + 0xACB330), OnDividerLocation);
-    std::fprintf(log, "survival Divider birth location: signature=%d hook=%d\n", locationMatches, static_cast<bool>(dividerLocationHook));
+    // the location hook and the script teleport are shared with the extra spawns (runtime_more_enemies.inc)
+    if (missing.empty()) InstallBirthLocation();
+    if (!scriptTeleportReady) scriptTeleportReady = ScriptTeleportSignatures();
+    std::fprintf(log, "survival birth location (direct spawns created on their spot): signature=%d hook=%d BirthPlacement=%d\n", birthLocationMatches ? 1 : 0,
+                 static_cast<bool>(birthLocationHook), cfg.birthPlacement ? 1 : 0);
+    std::fprintf(log, "survival placement teleport (SimpleTeleport's character warp for a direct one placed again): signature=%d\n", scriptTeleportReady ? 1 : 0);
     BuildDonors();
     std::string families;
     for (const auto& d : directDonors) families += " " + d.first + "=" + std::to_string(d.second.size());
@@ -5809,7 +6325,7 @@ void WriteDiagnostics(FILE* log) {
     if (signature == lastSignature || now - lastSummary < 10000) return;
     lastSignature = signature;
     lastSummary = now;
-    std::fprintf(log, "survival summary state=%s run=%ld wave=%ld alive=%ld left=%ld spawned=%ld killed=%ld waves_started=%ld cleared=%ld casts=%ld cast_faults=%ld cast_us_avg=%ld cast_us_max=%ld wall_nudges=%ld wall_refusals=%ld "
+    std::fprintf(log, "survival summary state=%s run=%ld wave=%ld alive=%ld left=%ld spawned=%ld killed=%ld waves_started=%ld cleared=%ld casts=%ld cast_faults=%ld cast_us_avg=%ld cast_us_max=%ld wall_nudges=%ld wall_refusals=%ld follower_spots_refused=%ld off_mesh_kills=%ld ubermorph_pokes=%ld poke_faults=%ld "
                       "frozen_kills=%ld escalated=%ld health=%ld speed=%ld esc_faults=%ld enhanced_picks=%ld ordinary_picks=%ld enhanced_fallback_refused=%ld hud_pushes=%ld pauses=%ld paused_ticks=%ld paused_s=%u "
                       "driver frame=%ld machine=%ld threads frame=%lu machine=%lu pool_stream=%lu tick_faults=%ld faults=%ld last_fault=%08X lines=%ld over_budget=%ld lost=%ld\n",
                  StateName(static_cast<State>(InterlockedCompareExchange(&stateMirror, 0, 0))), InterlockedCompareExchange(&runsStarted, 0, 0),
@@ -5818,7 +6334,7 @@ void WriteDiagnostics(FILE* log) {
                  InterlockedCompareExchange(&wavesCleared, 0, 0), InterlockedCompareExchange(&casts, 0, 0), InterlockedCompareExchange(&castFaults, 0, 0),
                  InterlockedCompareExchange(&casts, 0, 0) ? InterlockedCompareExchange(&castMicros, 0, 0) / InterlockedCompareExchange(&casts, 0, 0) : 0L,
                  InterlockedCompareExchange(&castMicrosMax, 0, 0),
-                 InterlockedCompareExchange(&wallNudges, 0, 0), InterlockedCompareExchange(&wallRefusals, 0, 0), InterlockedCompareExchange(&frozenKills, 0, 0),
+                 InterlockedCompareExchange(&wallNudges, 0, 0), InterlockedCompareExchange(&wallRefusals, 0, 0), InterlockedCompareExchange(&followerRefused, 0, 0), InterlockedCompareExchange(&offMeshKills, 0, 0), InterlockedCompareExchange(&uberPokes, 0, 0), InterlockedCompareExchange(&uberPokeFaults, 0, 0), InterlockedCompareExchange(&frozenKills, 0, 0),
                  InterlockedCompareExchange(&escalatedEnemies, 0, 0), InterlockedCompareExchange(&escalatedHealth, 0, 0),
                  InterlockedCompareExchange(&escalatedSpeed, 0, 0), InterlockedCompareExchange(&escalationFaults, 0, 0),
                  InterlockedCompareExchange(&enhancedPicks, 0, 0), InterlockedCompareExchange(&ordinaryPicks, 0, 0),
@@ -5835,6 +6351,21 @@ void WriteDiagnostics(FILE* log) {
                  InterlockedCompareExchange(&ventRetiredSkips, 0, 0), InterlockedCompareExchange(&enginesNearSkipped, 0, 0),
                  InterlockedCompareExchange(&navReports, 0, 0), InterlockedCompareExchange(&navReached, 0, 0),
                  InterlockedCompareExchange(&navShort, 0, 0), InterlockedCompareExchange(&navNoPath, 0, 0));
+    std::fprintf(log, "survival births tried=%ld packet=%ld location=%ld | at 0.5 s: born on the spot held=%ld moved=%ld, placed afterwards held=%ld moved=%ld | "
+                      "placed again by teleport=%ld by matrix=%ld\n",
+                 InterlockedCompareExchange(&birthsTried, 0, 0), InterlockedCompareExchange(&birthsPacket, 0, 0), InterlockedCompareExchange(&birthsLocation, 0, 0),
+                 InterlockedCompareExchange(&birthsHeld, 0, 0), InterlockedCompareExchange(&birthsMoved, 0, 0), InterlockedCompareExchange(&placedHeld, 0, 0),
+                 InterlockedCompareExchange(&placedMoved, 0, 0), InterlockedCompareExchange(&teleportsRetail, 0, 0), InterlockedCompareExchange(&teleportsFallback, 0, 0));
+    {
+        const AheadStats& a = aheadRun;
+        std::fprintf(log, "survival spawn sides on=%d models=%u with_gate=%u walks=%u direct scored=%u onward=%u side=%u pocket=%u unknown=%u corner=%u short_walk=%u "
+                          "chosen=%u onward=%u pocket=%u fallback=%u | vents scored=%u onward=%u pocket=%u short=%u short_used=%u chosen_onward=%u chosen_pocket=%u | "
+                          "packs by vent=%ld direct_after_wait=%ld | misplaced in_wall=%ld held=%ld late=%ld\n",
+                     cfg.spawnFromAhead ? 1 : 0, a.builds, a.useful, a.walks, a.scored, a.side[1], a.side[2], a.side[3], a.side[0], a.corner, a.shortPath, a.chosen,
+                     a.chosenSide[1], a.chosenSide[3], a.fallback, a.ventScored, a.ventSide[1], a.ventSide[3], a.ventShort, a.ventShortUsed, a.ventChosenSide[1],
+                     a.ventChosenSide[3], InterlockedCompareExchange(&packVentMade, 0, 0), InterlockedCompareExchange(&packDirectAfterWait, 0, 0),
+                     InterlockedCompareExchange(&misplacedInWall, 0, 0), InterlockedCompareExchange(&misplacedHeld, 0, 0), InterlockedCompareExchange(&misplacedLate, 0, 0));
+    }
     size_t directCopies = 0;
     for (const auto& f : twitcherDirect) directCopies += f.second.size();
     std::fprintf(log, "survival severed from_wave=%u too_early=%ld\n", cfg.severedFromWave, InterlockedCompareExchange(&twitcherTooEarly, 0, 0));
