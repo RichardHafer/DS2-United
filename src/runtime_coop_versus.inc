@@ -14,6 +14,7 @@
 //   - NativeRespawn: the spawn point selector on every machine, the host queues
 //     the dead and hands out the points;
 //   - TeamGroups: refs and team groups for every Player and NecroPlayer.
+namespace objective_net { bool ReadyForRound(); bool Idle(); }
 namespace versus {
 namespace vs = coop_versus;
 namespace mp = coop_mpnative;
@@ -132,32 +133,88 @@ const char* NameOf(uint64_t ref, char (&out)[24]) {
 }
 
 // --- traffic ---
-struct Outgoing { vs::Packet p; int left = 0; DWORD next = 0; };
-Outgoing outbox[24];
-uint32_t seq = 0;
-vs::SeqWindow seen[16];
-uint32_t seenToken[16]{};   // a sender that restarted its game starts its sequence over
-volatile LONG sent = 0, received = 0, refused = 0, duplicates = 0, kindsIn[9]{};
-// Each packet goes out three times, 150 ms apart; the receivers take it once.
+namespace delivery = coop_versus_delivery;
+delivery::Outbox<vs::Packet, 64, 8> outbox;
+delivery::Inbox<vs::Packet, 64> inbox;
+SRWLOCK inboxLock = SRWLOCK_INIT;
+uint64_t deliveryMatch = 0;
+volatile LONG deliveryFailed = 0;
+volatile LONG gameplayReady = 0;
+uint64_t gameplayMatch = 0;
+bool loadCycleSeen = true;
+bool GameplayReady() {
+    return !network || !mpnative::InVersus() || !mpmap::InVisit() ||
+           (gameplayMatch == lobby::versusMatchId && InterlockedCompareExchange(&gameplayReady, 0, 0) != 0);
+}
+volatile LONG sent = 0, received = 0, refused = 0, duplicates = 0, kindsIn[17]{};
+volatile LONG inboxFull = 0, invalidSender = 0, invalidPayload = 0;
+volatile LONG deliveryExpired = 0, deliveryAcks = 0, wrongEpoch = 0;
+void EnsureDeliveryLocked() {
+    if (deliveryMatch == lobby::versusMatchId) return;
+    deliveryMatch = lobby::versusMatchId;
+    outbox = decltype(outbox){};
+    inbox.Begin({deliveryMatch, 1});
+    InterlockedExchange(&deliveryFailed, 0);
+}
+void SendPacket(const vs::Packet& p, uint8_t mask) {
+    if (dataSock == INVALID_SOCKET) return;
+    for (const auto& peer : peerTable.peers) {
+        if (!peer.Addressable() || peer.machine >= 8 || !(mask & (1u << peer.machine))) continue;
+        sockaddr_in to{};
+        to.sin_family = AF_INET; to.sin_addr.s_addr = peer.ip; to.sin_port = peer.port;
+        if (relay_io::Send(2, dataSock, reinterpret_cast<const char*>(&p), sizeof(p), 0,
+                     reinterpret_cast<sockaddr*>(&to), sizeof(to)) == sizeof(p)) InterlockedIncrement(&sent);
+    }
+}
+bool DeliveryIdle() {
+    AcquireSRWLockShared(&inboxLock);
+    const bool idle = outbox.Count() == 0;
+    ReleaseSRWLockShared(&inboxLock);
+    return idle;
+}
 void Queue(vs::Packet p, DWORD now) {
+    if (!network) return;
     p.magic = vs::kMagic;
     p.version = vs::kVersion;
     p.machine = static_cast<uint8_t>(machineIndex);
     p.token = peerReadiness.token;
-    p.seq = ++seq;
     p.round = mpnative::roundNo;
-    for (auto& o : outbox)
-        if (o.left <= 0) { o.p = p; o.left = 3; o.next = now; return; }
-    InterlockedIncrement(&refused);   // full: dropped
+    p.matchId = lobby::versusMatchId;
+    uint8_t recipients = IsHost() ? static_cast<uint8_t>(lobby::versusMembers & ~1u) : 1;
+    if (IsHost() && (p.kind == vs::kSpawnPoint || p.kind == vs::kRespawnDelay)) {
+        const int machine = mp::MachineOfRef(p.ref);
+        recipients = machine > 0 && machine < 8 ? static_cast<uint8_t>(recipients & (1u << machine)) : 0;
+    }
+    if (!recipients) return;
+    AcquireSRWLockExclusive(&inboxLock);
+    EnsureDeliveryLocked();
+    const auto result = outbox.Queue({p.matchId, p.round}, p, recipients, p.kind != vs::kScore && p.kind != vs::kScoreAsk, now);
+    ReleaseSRWLockExclusive(&inboxLock);
+    if (result != delivery::Enqueue::Accepted) {
+        InterlockedIncrement(&refused);
+        InterlockedExchange(&deliveryFailed, 1);
+        Line("delivery refused: kind %s match %016llX round %u recipients %02X reason %u", vs::KindName(p.kind), p.matchId, p.round, recipients, static_cast<unsigned>(result));
+    }
 }
 void Flush(DWORD now) {
-    if (!network) { for (auto& o : outbox) o.left = 0; return; }
-    for (auto& o : outbox) {
-        if (o.left <= 0 || static_cast<LONG>(now - o.next) < 0) continue;
-        if (SendToPeers(&o.p, sizeof(o.p)) > 0) InterlockedIncrement(&sent);
-        --o.left;
-        o.next = now + 150;
+    if (!network) return;
+    AcquireSRWLockExclusive(&inboxLock);
+    EnsureDeliveryLocked();
+    decltype(outbox)::Event expired;
+    while (outbox.TakeExpired(now, expired)) {
+        InterlockedIncrement(&deliveryExpired);
+        InterlockedExchange(&deliveryFailed, 1);
+        Line("delivery expired: event %u kind %s match %016llX round %u missing %02X", expired.id, vs::KindName(expired.payload.kind), expired.epoch.match, expired.epoch.round, expired.pending);
     }
+    for (unsigned budget = 0; budget < 16; ++budget) {
+        auto* e = outbox.FindDue(now);
+        if (!e) break;
+        vs::Packet p = e->payload;
+        p.seq = e->id;
+        SendPacket(p, e->pending);
+        outbox.MarkSent(e->id, now);
+    }
+    ReleaseSRWLockExclusive(&inboxLock);
 }
 vs::Packet Make(uint8_t kind, uint64_t ref = 0, uint64_t other = 0, int32_t a = 0, int32_t b = 0) {
     vs::Packet p;
@@ -170,24 +227,39 @@ vs::Packet Make(uint8_t kind, uint64_t ref = 0, uint64_t other = 0, int32_t a = 
 }
 
 // Received packets wait here for the game thread.
-SRWLOCK inboxLock = SRWLOCK_INIT;
-vs::Packet inbox[32];
-unsigned inboxCount = 0;
-bool OnBytes(const void* data, int size) {
+bool OnBytes(const void* data, int size, const coop_peers::Peer& source, bool hostEndpoint) {
     vs::Packet p;
     if (!vs::Parse(data, size, p)) return false;
-    if (p.version != vs::kVersion || !KnownPeerToken(p.token) || p.machine >= 16 || p.kind == 0 || p.kind > 8) { InterlockedIncrement(&refused); return true; }
-    if (vs::FromHostOnly(p.kind) ? p.machine != 0 || IsHost() : !IsHost()) return true;   // not for us
-    AcquireSRWLockExclusive(&inboxLock);
-    if (seenToken[p.machine] != p.token) {
-        seenToken[p.machine] = p.token;
-        seen[p.machine] = vs::SeqWindow{};
+    if (!vs::ValidSender(p, source.token, source.machine, hostEndpoint, IsHost())) {
+        InterlockedIncrement(&invalidSender); InterlockedIncrement(&refused); return true;
     }
-    const bool fresh = seen[p.machine].Fresh(p.seq);
-    if (fresh && inboxCount < std::size(inbox)) inbox[inboxCount++] = p;
+    if (!vs::ValidPayload(p)) {
+        InterlockedIncrement(&invalidPayload); InterlockedIncrement(&refused); return true;
+    }
+    AcquireSRWLockExclusive(&inboxLock);
+    EnsureDeliveryLocked();
+    if (p.matchId != deliveryMatch || !(lobby::versusMembers & (1u << source.machine))) {
+        ReleaseSRWLockExclusive(&inboxLock);
+        InterlockedIncrement(&wrongEpoch);
+        return true;
+    }
+    if (p.kind == vs::kAck) {
+        if (p.a == static_cast<int32_t>(machineIndex) && outbox.Ack({p.matchId, p.round}, p.seq, source.machine)) InterlockedIncrement(&deliveryAcks);
+        ReleaseSRWLockExclusive(&inboxLock);
+        return true;
+    }
+    const auto result = inbox.Push({p.matchId, 1}, p.seq, p.machine, p);
     ReleaseSRWLockExclusive(&inboxLock);
-    InterlockedIncrement(fresh ? &received : &duplicates);
-    if (fresh) InterlockedIncrement(&kindsIn[p.kind]);
+    if (result == delivery::Receive::Accepted || result == delivery::Receive::Duplicate) {
+        vs::Packet ack;
+        ack.kind = vs::kAck; ack.machine = static_cast<uint8_t>(machineIndex); ack.token = peerReadiness.token;
+        ack.matchId = p.matchId; ack.round = p.round; ack.seq = p.seq; ack.a = p.machine;
+        SendPacket(ack, static_cast<uint8_t>(1u << p.machine));
+    }
+    if (result == delivery::Receive::Full) InterlockedIncrement(&inboxFull);
+    else if (result == delivery::Receive::TooOld) InterlockedExchange(&deliveryFailed, 1);
+    else if (result == delivery::Receive::Duplicate) InterlockedIncrement(&duplicates);
+    else { InterlockedIncrement(&received); InterlockedIncrement(&kindsIn[p.kind]); }
     return true;
 }
 
@@ -214,6 +286,7 @@ void ClearBits(uint32_t lm, const char* why) {
 // like round 1, and CheckpointLoadComplete never sees the bit (state 0xD would
 // spawn a second Isaac through MPSpawnInitialPlayer).
 void __cdecl OnResetForRestart() {
+    loadCycleSeen = true;
     if (bitsOurs) ClearBits(Ptr(base + kLevelManager), "quick restart");
     resetHook.ccall<void>();
 }
@@ -546,6 +619,7 @@ __declspec(noinline) void ApplyEvent(uint32_t impl, uint32_t type, uint32_t n, u
 // Player kills of the current round by team (entry +0xF0: 0 humans, 1 necros),
 // counted on the host for the survival director's Versus slashers.
 volatile LONG roundKills[2] = {};
+bool roundScoringClosed = false;
 void HostApply(uint32_t impl, uint64_t ref, uint32_t type, uint32_t n, uint64_t other) {
     ApplyEvent(impl, type, n, other, false);
     InterlockedIncrement(&eventsApplied);
@@ -562,6 +636,7 @@ void HostApply(uint32_t impl, uint64_t ref, uint32_t type, uint32_t n, uint64_t 
 // entry is dropped by 0x010D9F00), and the replay gives the necro his points.
 volatile LONG botKillsCredited = 0, botKillsNoHit = 0, botKillsStale = 0, botKillsNotNecro = 0, botKillsNoEntry = 0, botKillsNotHost = 0;
 void CreditBotKill(unsigned bot, uint64_t ref, uint16_t flags, DWORD ageMs) {
+    if (roundScoringClosed || !GameplayReady()) return;
     if (!ScoringOn()) return;
     const char* why = nullptr;
     volatile LONG* counter = nullptr;
@@ -589,6 +664,7 @@ void __fastcall OnEntryEvent(void* self, void*, uint32_t type, uint32_t n, uint3
     uint64_t ref = 0;
     Read(impl + 0xE8, &ref, 8);
     if (replaying || !ScoringOn() || mp::MachineOfRef(ref) < 0) { entryEventHook.thiscall<void>(self, type, n, otherLo, otherHi); return; }
+    if (roundScoringClosed || !GameplayReady()) { InterlockedIncrement(&eventsDropped); return; }
     const uint64_t other = (static_cast<uint64_t>(otherHi) << 32) | otherLo;
     InterlockedIncrement(&eventsLocal);
     // objective completion runs on every machine: each counts only its own player's
@@ -710,14 +786,81 @@ void __fastcall OnKillerInfo(void* self, void*, uint32_t attackerFlags, const ui
 // --- rounds ---
 safetyhook::InlineHook activateHook;
 vs::Match match;
+uint8_t roundReadyMask = 0;
+bool roundReadySent = false;
+int pendingTransition = 0;
+uint64_t resultsMatch = 0;
+bool aborted = false;
+DWORD clientFinishAt = 0;
+coop_versus_lifecycle::Participants loaded;
+coop_versus_lifecycle::Finish finish;
+coop_versus_lifecycle::Result preparedResult;
+char resultNames[8][24]{};
+namespace journal = coop_versus_journal;
+journal::Status journalStatus = journal::Status::Ok;
+bool JournalPhase(journal::Phase phase) {
+    if (!network) return true;
+    journalStatus = journal::SetPhase(mpnative::profilePath, preparedResult.match, preparedResult.Fingerprint(), phase);
+    gate::Event("versus journal phase: match %016llX phase %u status %s", preparedResult.match, static_cast<unsigned>(phase), journal::Name(journalStatus));
+    return journalStatus == journal::Status::Ok;
+}
+void JournalAbort() {
+    if (!network) return;
+    journal::File file;
+    journalStatus = journal::Load(mpnative::profilePath, file);
+    if (journalStatus == journal::Status::Ok) {
+        auto* record = journal::Find(file, preparedResult.match, preparedResult.Fingerprint());
+        if (record && record->phase == journal::Phase::Awarded) JournalPhase(journal::Phase::Incomplete);
+        else if (record && record->phase == journal::Phase::Prepared && record->host) JournalPhase(journal::Phase::Abandoned);
+    }
+    journalStatus = journal::Ready(mpnative::profilePath);
+    if (journalStatus != journal::Status::Ok) gate::Event("versus journal requires recovery: %s; ordinary campaign play remains available", journal::Name(journalStatus));
+}
+bool loadReadySent = false, startRoundSent = false, finishReadySent = false, finishDoneSent = false;
+DWORD loadBeganAt = 0, loadLogAt = 0;
+void AbortMatch(DWORD now, const char* reason) {
+    if (aborted) return;
+    aborted = true;
+    pendingTransition = 0;
+    JournalAbort();
+    Line("match %016llX %s: %s", lobby::versusMatchId, finish.HasCommitted() ? "COMMITTED WITH INCOMPLETE DELIVERY" : "ABORTED WITHOUT COMMIT", reason);
+    gate::Event("versus match %016llX %s: %s", lobby::versusMatchId, finish.HasCommitted() ? "COMMITTED WITH INCOMPLETE DELIVERY" : "ABORTED WITHOUT COMMIT", reason);
+    notice::Enqueue(finish.HasCommitted() ? "MATCH RESULT COMMITTED - DELIVERY INCOMPLETE" : "VERSUS MATCH ABORTED - SEE DS2UNITED.LOG");
+    mpmap::ReturnToCampaign(now, reason);
+}
 bool roundReplay = false, restartWanted = false;
 DWORD restartSince = 0;
 bool sawIdle = true;   // the next arrival is a new match
+bool NativeStartContext(uint64_t& id, uint8_t& round, unsigned& map, bool& ready) {
+    const auto phase = mpmap::visit.phase;
+    if (!network || !mpnative::InVersus() || !lobby::versusMatchId || !lobby::versusMembers ||
+        (aborted && !sawIdle) || phase == coop_mpmap::Phase::Idle ||
+        phase == coop_mpmap::Phase::Returning || mpmap::mapIndex < 0 || mpmap::mapIndex >= 7) return false;
+    id = lobby::versusMatchId;
+    round = sawIdle ? 1 : match.round;
+    map = static_cast<unsigned>(mpmap::mapIndex);
+    ready = OnMap() && GameplayReady();
+    return true;
+}
+bool LoadingHold() {
+    using Phase = coop_versus_loading::Phase;
+    Phase phase = Phase::Idle;
+    switch (mpmap::visit.phase) {
+    case coop_mpmap::Phase::Loading: phase = Phase::Loading; break;
+    case coop_mpmap::Phase::Arrived: phase = Phase::Arrived; break;
+    default: return false;
+    }
+    const bool authorized = lobby::versusMatchId && lobby::versusMembers && mpmap::mapIndex >= 0 && mpmap::mapIndex < 7;
+    return coop_versus_loading::Hold({network, mpnative::enabled, mpnative::InVersus(), authorized, phase,
+                                    sawIdle, aborted, match.stage == vs::Stage::Playing, OnMap() && GameplayReady()});
+}
+bool LoadingHooksReady() { return cutscene::LoadingInputHookReady() && hits::LoadingDamageHooksReady(); }
 volatile LONG activations = 0, localEndsIgnored = 0, roundEnds = 0, swaps = 0, restartsPulled = 0, matchOvers = 0;
 const char* TeamName(int team) { return team == 0 ? "HUMANS" : team == 1 ? "NECROMORPHS" : "NOBODY"; }
 void __fastcall OnActivate(void* self, void*, uint32_t team) {
     InterlockedIncrement(&activations);
     if (!installed || !cfg.rounds || !InterlockedCompareExchange(&mpnative::active, 0, 0) || roundReplay) { activateHook.thiscall<void>(self, team); return; }
+    if (!GameplayReady()) { AbortMatch(GetTickCount(), "the native round ended before all players loaded"); return; }
     const uint8_t winner = static_cast<uint8_t>(team);
     if (!Hosting()) {
         InterlockedIncrement(&localEndsIgnored);
@@ -727,6 +870,7 @@ void __fastcall OnActivate(void* self, void*, uint32_t team) {
     activateHook.thiscall<void>(self, team);
     const DWORD now = GetTickCount();
     if (!match.End(mpnative::roundNo, winner, now)) return;
+    roundScoringClosed = true;
     InterlockedIncrement(&roundEnds);
     Queue(Make(vs::kRoundEnd, 0, 0, mpnative::roundNo, winner), now);
     char text[64];
@@ -837,6 +981,14 @@ void __fastcall OnPauseQuit(void* self, void*, const unsigned char* result) {
 // Every machine, on the host's word: screens down, round 2 in the score
 // tables, the teams flipped, the selector gone; the host then restarts.
 void Swap(DWORD now) {
+    InterlockedExchange(&gameplayReady, network ? 0 : 1);
+    loaded = {lobby::versusMembers, 0};
+    loadReadySent = startRoundSent = false;
+    loadCycleSeen = false;
+    loadBeganAt = now;
+    roundScoringClosed = false;
+    roundReadyMask = 0;
+    roundReadySent = false;
     InterlockedIncrement(&swaps);
     HideRoundScreens();
     const uint32_t dgm = Ptr(base + menu::kGameManager), sm = Ptr(base + kScoreManager);
@@ -871,58 +1023,116 @@ void Swap(DWORD now) {
     Line("sides swap: round 2, %u score entries flipped, DGM %08X SM %08X; %s", flipped, dgm, sm, restartWanted ? "pulling the restart" : "following the host's restart");
     (void)now;
 }
-int ScoreFor(uint64_t ref, uint8_t round, uint8_t team) {
+bool ScoreFor(uint64_t ref, uint8_t round, uint8_t team, int32_t& result) {
     __try {
-        return reinterpret_cast<int(__cdecl*)(uint32_t, uint32_t, uint32_t, uint32_t)>(base + kScoreForRound)(static_cast<uint32_t>(ref), static_cast<uint32_t>(ref >> 32),
-                                                                                                            round, team);
+        result = reinterpret_cast<int(__cdecl*)(uint32_t, uint32_t, uint32_t, uint32_t)>(base + kScoreForRound)(static_cast<uint32_t>(ref), static_cast<uint32_t>(ref >> 32), round, team);
+        return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         InterlockedIncrement(&faults);
-        return 0;
+        gate::Event("versus result score read fault: ref %08X round %u team %u", static_cast<uint32_t>(ref), round, team);
+        return false;
     }
 }
-void Results() {
+bool PrepareResult() {
+    if (aborted || match.round != 2 || match.stage != vs::Stage::RoundOver) {
+        gate::Event("versus result preparation rejected: aborted %d round %u stage %u", aborted ? 1 : 0, match.round, static_cast<unsigned>(match.stage));
+        return false;
+    }
+    if (preparedResult.frozen) return preparedResult.match == (network ? lobby::versusMatchId : 0);
     AcquireSRWLockShared(&mpnative::lock);
     const mp::Roster r = mpnative::roster;
     ReleaseSRWLockShared(&mpnative::lock);
-    struct Line_ { char name[24]; int score; } rows[mp::kMaxPlayers]{};
+    if (!r.count || r.count > mp::kMaxPlayers || !r.Find(machineIndex)) { gate::Event("versus result roster invalid: count %u own %u", r.count, machineIndex); return false; }
+    coop_versus_lifecycle::Result next;
+    next.match = network ? lobby::versusMatchId : 0;
+    coop_versus_lifecycle::Fingerprint64 rules;
+    rules.U32(static_cast<uint32_t>(std::size(vs::kPoints)));
+    for (const auto& points : vs::kPoints) { rules.U32(points.hash); rules.U32(static_cast<uint32_t>(points.value)); }
+    next.scoringRules = rules.Get();
+    next.own = static_cast<uint8_t>(machineIndex);
+    next.expected = network ? lobby::versusMembers : static_cast<uint8_t>(1u << machineIndex);
+    if (!network) for (unsigned i = 0; i < r.count; ++i)
+        if (r.entries[i].machine < 8 && r.entries[i].team <= mp::kNecro) next.expected |= static_cast<uint8_t>(1u << r.entries[i].machine);
+    next.winner[0] = match.winner[1];
+    next.winner[1] = match.winner[2];
+    const uint32_t sm = Ptr(base + kScoreManager);
+    if (!sm) { gate::Event("versus result preparation: score manager missing"); return false; }
+    for (unsigned m = 0; m < 8; ++m) {
+        if (!(next.expected & (1u << m))) continue;
+        const auto* entry = r.Find(m);
+        if (!entry || entry->team > mp::kNecro || !FindEntry(sm, mp::RefFor(m))) {
+            gate::Event("versus result entry invalid: machine %u roster %d team %u score_manager %08X", m, entry ? 1 : 0, entry ? entry->team : 255, sm);
+            return false;
+        }
+        int32_t first = 0, second = 0;
+        if (!ScoreFor(mp::RefFor(m), 0, entry->team, first) || !ScoreFor(mp::RefFor(m), 1, entry->team ^ 1, second) ||
+            !next.Capture(m, entry->team, first, second)) return false;
+        std::memcpy(resultNames[m], entry->name, sizeof(resultNames[m]));
+        resultNames[m][sizeof(resultNames[m]) - 1] = 0;
+    }
+    if (!next.Freeze(cfg.roundWin, cfg.bothRounds)) {
+        gate::Event("versus result snapshot invalid: expected %02X captured %02X own %u winners %d/%d", next.expected, next.captured, next.own, next.winner[0], next.winner[1]);
+        return false;
+    }
+    preparedResult = next;
+    Line("result prepared: match %016llX members %02X own %u award %u digest %016llX rules %016llX", next.match, next.expected, next.own, next.earned, next.Fingerprint(), next.scoringRules);
+    return true;
+}
+bool ResultAgrees(uint64_t expected, unsigned source) {
+    const uint64_t local = preparedResult.Fingerprint();
+    if (expected && local == expected) return true;
+    gate::Event("versus result disagreement: source %u expected %016llX local %016llX frozen %d members %02X captured %02X missing %02X winners %d/%d rules %016llX bonuses %d/%d", source, expected, local,
+         preparedResult.frozen ? 1 : 0, preparedResult.expected, preparedResult.captured, preparedResult.expected & ~preparedResult.captured,
+         preparedResult.winner[0], preparedResult.winner[1], preparedResult.scoringRules, preparedResult.roundBonus, preparedResult.sweepBonus);
+    for (unsigned m = 0; m < 8; ++m)
+        if (preparedResult.captured & (1u << m)) gate::Event("versus result disagreement entry: machine %u team %u scores %d/%d", m, preparedResult.teams[m], preparedResult.scores[m][0], preparedResult.scores[m][1]);
+    return false;
+}
+bool PrepareJournal() {
+    if (!network) return true;
+    journal::Rule rules[std::size(vs::kPoints)]{};
+    for (unsigned i = 0; i < std::size(vs::kPoints); ++i) rules[i] = {vs::kPoints[i].hash, vs::kPoints[i].value};
+    journalStatus = journal::Prepare(mpnative::profilePath, preparedResult, rules, static_cast<uint32_t>(std::size(rules)), peerReadiness.token, Hosting());
+    gate::Event("versus journal prepared: match %016llX digest %016llX status %s", preparedResult.match, preparedResult.Fingerprint(), journal::Name(journalStatus));
+    return journalStatus == journal::Status::Ok;
+}
+bool Results() {
+    if (aborted || !preparedResult.frozen || preparedResult.match != (network ? lobby::versusMatchId : 0)) return false;
+    if (network && preparedResult.match && resultsMatch == preparedResult.match) return true;
+    const uint32_t earned = preparedResult.earned;
+    const unsigned before = mp::LevelForXp(mpnative::profile.xp);
+    auto award = coop_profile_store::AwardResult::Failed;
+    if (network) journalStatus = journal::Apply(mpnative::profilePath, preparedResult.match, preparedResult.Fingerprint(), mpnative::AwardMatchXp, award);
+    else award = mpnative::AwardMatchXp(0, earned);
+    if ((network && journalStatus != journal::Status::Ok) || award == coop_profile_store::AwardResult::Failed || award == coop_profile_store::AwardResult::Conflict) {
+        gate::Event("versus result persistence failed: match %016llX award %u status %u", preparedResult.match, earned, static_cast<unsigned>(award));
+        if (network) gate::Event("versus journal award status: %s", journal::Name(journalStatus));
+        return false;
+    }
+    resultsMatch = preparedResult.match;
+    struct Line_ { char name[24]; int64_t score; } rows[mp::kMaxPlayers]{};
     unsigned n = 0;
-    for (unsigned i = 0; i < r.count && n < mp::kMaxPlayers; ++i) {
-        const mp::Entry& e = r.entries[i];
-        if (e.team > mp::kNecro) continue;
-        const uint64_t ref = mp::RefFor(e.machine);
-        const int score = ScoreFor(ref, 0, mp::EffectiveTeam(e.team, 1)) + ScoreFor(ref, 1, mp::EffectiveTeam(e.team, 2));
-        std::memcpy(rows[n].name, e.name, sizeof(rows[n].name));
-        rows[n].score = score;
+    for (unsigned m = 0; m < 8 && n < mp::kMaxPlayers; ++m) {
+        if (!(preparedResult.expected & (1u << m))) continue;
+        std::memcpy(rows[n].name, resultNames[m], sizeof(rows[n].name));
+        rows[n].score = preparedResult.Total(m);
         ++n;
     }
     for (unsigned i = 1; i < n; ++i)
         for (unsigned j = i; j > 0 && rows[j].score > rows[j - 1].score; --j) std::swap(rows[j], rows[j - 1]);
     char text[96];
-    std::snprintf(text, sizeof(text), "MATCH OVER - ROUND 1: %s, ROUND 2: %s", TeamName(match.winner[1]), TeamName(match.winner[2]));
+    std::snprintf(text, sizeof(text), "MATCH OVER - ROUND 1: %s, ROUND 2: %s", TeamName(preparedResult.winner[0]), TeamName(preparedResult.winner[1]));
     notice::Enqueue(text);
     for (unsigned i = 0; i < n && i < 4; ++i) {
-        std::snprintf(text, sizeof(text), "%u. %s  %d", i + 1, rows[i].name, rows[i].score);
+        std::snprintf(text, sizeof(text), "%u. %s  %lld", i + 1, rows[i].name, static_cast<long long>(rows[i].score));
         notice::Enqueue(text);
     }
-    for (unsigned i = 0; i < n; ++i) Line("result %u: '%s' %d", i + 1, rows[i].name, rows[i].score);
-    // the match score is the XP, as natively; the lobby shows the level from it
-    const uint64_t own = OwnRef();
-    const mp::Entry* me = r.Find(machineIndex);
-    if (!me || me->team > mp::kNecro) return;
-    // and the retail round bonus: 1000 per round your team won, 2000 more for both
-    const unsigned won = (match.winner[1] == static_cast<int8_t>(mp::EffectiveTeam(me->team, 1))) +
-                         (match.winner[2] == static_cast<int8_t>(mp::EffectiveTeam(me->team, 2)));
-    const int bonus = static_cast<int>(won) * cfg.roundWin + (won == 2 ? cfg.bothRounds : 0);
-    const int earned = ScoreFor(own, 0, mp::EffectiveTeam(me->team, 1)) + ScoreFor(own, 1, mp::EffectiveTeam(me->team, 2)) + bonus;
-    if (bonus) Line("profile: %u round(s) won, +%d XP bonus", won, bonus);
-    if (earned <= 0) return;
-    const unsigned before = mp::LevelForXp(mpnative::profile.xp);
-    mpnative::profile.xp += static_cast<uint32_t>(earned);
-    mpnative::SaveProfile();
+    for (unsigned i = 0; i < n; ++i) Line("result %u: '%s' %lld", i + 1, rows[i].name, static_cast<long long>(rows[i].score));
     const unsigned after = mp::LevelForXp(mpnative::profile.xp);
-    std::snprintf(text, sizeof(text), after > before ? "+%d XP - LEVEL %u!" : "+%d XP (LEVEL %u)", earned, after);
+    std::snprintf(text, sizeof(text), after > before ? "+%u XP - LEVEL %u!" : "+%u XP (LEVEL %u)", earned, after);
     notice::Enqueue(text);
-    Line("profile: +%d XP, now %u (level %u -> %u)", earned, mpnative::profile.xp, before, after);
+    Line("profile: award %u XP, now %u (level %u -> %u), commit %u", earned, mpnative::profile.xp, before, after, static_cast<unsigned>(award));
+    return true;
 }
 void MatchOver(DWORD now) {
     InterlockedIncrement(&matchOvers);
@@ -931,12 +1141,25 @@ void MatchOver(DWORD now) {
     Line("match over: back to the menu");
     mpmap::ReturnToCampaign(now, "versus match over");
 }
-void PollRounds(DWORD now) {
-    if (!cfg.rounds) return;
+void NoteMatchArrival() {
     if (mpmap::visit.phase == coop_mpmap::Phase::Idle) sawIdle = true;
     else if (sawIdle && mpmap::visit.phase == coop_mpmap::Phase::Arrived) {
         sawIdle = false;
         match = vs::Match{};
+        roundScoringClosed = false;
+        aborted = false;
+        roundReadyMask = 0;
+        roundReadySent = false;
+        pendingTransition = 0;
+        clientFinishAt = 0;
+        finish = {};
+        preparedResult = {};
+        finishReadySent = finishDoneSent = false;
+        loaded = {lobby::versusMembers, 0};
+        loadReadySent = startRoundSent = false;
+        loadCycleSeen = true;
+        loadBeganAt = GetTickCount();
+        InterlockedExchange(&gameplayReady, network ? 0 : 1);
         restartWanted = false;
         InterlockedExchange(&roundKills[0], 0);
         InterlockedExchange(&roundKills[1], 0);
@@ -944,6 +1167,60 @@ void PollRounds(DWORD now) {
         mpnative::roundNo = 1;
         ReleaseSRWLockExclusive(&mpnative::lock);
     }
+}
+void PollLoading(DWORD now) {
+    if (!OnMap() || aborted || GameplayReady()) return;
+    uint8_t links = static_cast<uint8_t>(1u << machineIndex);
+    uint8_t hello = links;
+    for (unsigned slot = 0; slot < coop_peers::kMaxPeers; ++slot) {
+        const auto& peer = peerTable.peers[slot];
+        if (!peer.Addressable() || peer.machine >= 8 || !peerRuntime[slot].readiness.Ready(now) || ntohs(peer.port) <= kDataPortOffset) continue;
+        hello |= static_cast<uint8_t>(1u << peer.machine);
+        if (reghost::ConnectionTo(peer.ip, ntohs(peer.port) - kDataPortOffset)) links |= static_cast<uint8_t>(1u << peer.machine);
+    }
+    bool rosterReady = true;
+    AcquireSRWLockShared(&mpnative::lock);
+    for (unsigned m = 0; m < 8; ++m)
+        if ((loaded.expected & (1u << m)) && !mpnative::roster.Find(m)) rosterReady = false;
+    ReleaseSRWLockShared(&mpnative::lock);
+    const uint32_t sm = Ptr(base + kScoreManager);
+    bool scoresReady = sm != 0;
+    uint8_t missingScores = 0;
+    for (unsigned m = 0; sm && m < 8; ++m)
+        if ((loaded.expected & (1u << m)) && !FindEntry(sm, mp::RefFor(m))) { scoresReady = false; missingScores |= static_cast<uint8_t>(1u << m); }
+    const bool body = LocalSlotZeroEntity() || necro::LocalGhost();
+    const bool objectivesReady = objective_net::ReadyForRound();
+    const bool spawnsReady = versus_spawns::ReadyForRound();
+    const bool local = objectivesReady && spawnsReady && loadCycleSeen && mpmap::LmState(nullptr) == coop_mpmap::kRunning && !Restarting() &&
+                       !LevelChangePending() && necro::PoolReady() && Ptr(base + kLevelSettings) && body && rosterReady && scoresReady &&
+                       (links & loaded.expected) == loaded.expected;
+    if (local && !loadReadySent) {
+        loadReadySent = true;
+        loaded.Mark(machineIndex);
+        if (!Hosting()) Queue(Make(vs::kLoadReady), now);
+        Line("load ready: match %016llX round %u links %02X expected %02X", lobby::versusMatchId, match.round, links, loaded.expected);
+    }
+    if (Hosting() && loaded.Complete()) {
+        if (!startRoundSent) { startRoundSent = true; Queue(Make(vs::kStartRound), now); }
+        else if (DeliveryIdle()) { gameplayMatch = lobby::versusMatchId; InterlockedExchange(&gameplayReady, 1); Line("round %u released after every start acknowledgement", match.round); }
+    }
+    if (now - loadLogAt >= 1000) {
+        loadLogAt = now;
+        Line("loading barrier: round %u local %d restart_seen %d links %02X missing_players %02X roster %d scores %d pool %d body %d", match.round,
+             local ? 1 : 0, loadCycleSeen ? 1 : 0, links, loaded.Missing(), rosterReady ? 1 : 0, scoresReady ? 1 : 0, necro::PoolReady() ? 1 : 0, body ? 1 : 0);
+        Line("loading prerequisites: hello %02X native_links %02X score_manager %08X missing_entries %02X settings %08X pool_mode %d demanded %d root %d model %d ghost_result %d LM %u restarting %d level_change %d", hello, links, sm,
+             sm ? missingScores : loaded.expected, Ptr(base + kLevelSettings), necro::poolMode, necro::poolDemanded ? 1 : 0, necro::poolStatus, necro::modelStatus,
+             mpnative::lastGhostResult, mpmap::LmState(nullptr), Restarting() ? 1 : 0, LevelChangePending() ? 1 : 0);
+        Line("loading objectives: inventory %d authored_spawns %d", objectivesReady ? 1 : 0, spawnsReady ? 1 : 0);
+        Line("loading guard: held %d hooks %d input %ld health %ld direct %ld prop %ld", LoadingHold() ? 1 : 0, LoadingHooksReady() ? 1 : 0,
+             InterlockedCompareExchange(&cutscene::loadingInputBlocked, 0, 0), InterlockedCompareExchange(&hits::loadingHealthBlocked, 0, 0),
+             InterlockedCompareExchange(&hits::loadingDirectBlocked, 0, 0), InterlockedCompareExchange(&hits::loadingPropBlocked, 0, 0));
+    }
+    if (!GameplayReady() && now - loadBeganAt >= 30000) AbortMatch(now, "not every frozen participant loaded and connected within 30 seconds");
+}
+void PollRounds(DWORD now) {
+    if (!cfg.rounds) return;
+    NoteMatchArrival();
     if (!OnMap()) return;
     if (restartWanted && checkpoint::PullRestart()) {
         restartWanted = false;
@@ -951,24 +1228,70 @@ void PollRounds(DWORD now) {
         Line("round 2: quick restart pulled");
     } else if (restartWanted && now - restartSince > 10000) {
         restartWanted = false;
-        Line("round 2: the quick restart was refused for 10 s (checkpoint module off or not in the level); round 2 plays on without it");
+        AbortMatch(now, "the side-swap checkpoint restart failed");
+        return;
     }
-    if (!Hosting()) return;
-    static bool resultsShown = false;
-    if (match.stage != vs::Stage::RoundOver) resultsShown = false;
-    if (match.round == 2 && match.stage == vs::Stage::RoundOver && !resultsShown && now - match.endedAt >= cfg.swapMs) {
-        resultsShown = true;
-        Results();
+    if (aborted) return;
+    if (!GameplayReady()) return;
+    if (!objective_net::Idle() || !versus_spawns::Idle()) return;
+    if (finish.phase != coop_versus_lifecycle::FinishPhase::Idle) {
+        if (now - finish.beganAt >= 30000) { AbortMatch(now, "match result confirmation did not converge within 30 seconds"); return; }
+        if (!Hosting()) {
+            if (finish.phase == coop_versus_lifecycle::FinishPhase::Preparing && !finishReadySent && DeliveryIdle()) {
+                if (!PrepareResult()) { AbortMatch(now, "local result preparation failed"); return; }
+                if (!ResultAgrees(finish.resultDigest, 0)) { AbortMatch(now, "local result differs from the host before commit"); return; }
+                if (!PrepareJournal()) { AbortMatch(now, "local result journal preparation failed"); return; }
+                finishReadySent = true;
+                finish.Ready(machineIndex, preparedResult.Fingerprint());
+                Queue(Make(vs::kFinishReady, preparedResult.Fingerprint()), now);
+            }
+            if (finish.phase == coop_versus_lifecycle::FinishPhase::Confirmed && DeliveryIdle() && now - clientFinishAt >= 1500) MatchOver(now);
+        } else if (DeliveryIdle()) {
+            if (finish.phase == coop_versus_lifecycle::FinishPhase::Preparing && finish.prepared.Complete()) {
+                if (!JournalPhase(journal::Phase::CommitIntent)) { AbortMatch(now, "host commit intent could not be persisted"); return; }
+                finish.Commit();
+                if (!Results()) { AbortMatch(now, "the host could not persist its committed result"); return; }
+                finish.Done(machineIndex);
+                Queue(Make(vs::kFinishCommit), now);
+            } else if (finish.phase == coop_versus_lifecycle::FinishPhase::Committed && finish.persisted.Complete()) {
+                if (!JournalPhase(journal::Phase::Confirmed)) { AbortMatch(now, "host result confirmation could not be persisted"); return; }
+                finish.Confirm();
+                Queue(Make(vs::kFinishConfirm), now);
+            } else if (finish.phase == coop_versus_lifecycle::FinishPhase::Confirmed) MatchOver(now);
+        }
+        return;
     }
+    if (!Hosting()) {
+        if (match.stage == vs::Stage::RoundOver && !roundReadySent && DeliveryIdle()) {
+            roundReadySent = true;
+            Queue(Make(vs::kRoundReady), now);
+        }
+        return;
+    }
+    if (pendingTransition && DeliveryIdle()) {
+        const int action = pendingTransition;
+        pendingTransition = 0;
+        if (action == 1) Swap(now);
+        return;
+    }
+    if (pendingTransition) return;
+    const uint8_t expected = network ? static_cast<uint8_t>(lobby::versusMembers & ~1u) : 0;
+    if (match.stage == vs::Stage::RoundOver && (roundReadyMask & expected) != expected) {
+        if (now - match.endedAt > 20000) AbortMatch(now, "a player did not finish its round events");
+        return;
+    }
+    if (!DeliveryIdle()) return;
     switch (match.Due(now, cfg.swapMs, cfg.resultsMs)) {
     case 1:
         Queue(Make(vs::kSwap, 0, 0, 2), now);
-        Swap(now);
+        pendingTransition = 1;
         break;
     case 2:
-        Queue(Make(vs::kMatchOver), now);
-        Flush(now);   // out before the level goes
-        MatchOver(now);
+        if (!PrepareResult()) { AbortMatch(now, "host result preparation failed"); break; }
+        if (!PrepareJournal()) { AbortMatch(now, "host result journal preparation failed"); break; }
+        finish.Begin(network ? lobby::versusMembers : static_cast<uint8_t>(1u << machineIndex), now, preparedResult.Fingerprint());
+        finish.Ready(machineIndex, preparedResult.Fingerprint());
+        Queue(Make(vs::kMatchOver, preparedResult.Fingerprint()), now);
         break;
     default: break;
     }
@@ -1083,6 +1406,9 @@ void PollGroups(DWORD now) {
 // with it; a peer's packet skipped that check (security review 2026-10-24).
 constexpr uint32_t kScoreTypeLimit = 0x18, kScoreCountLimit = 1000;
 void Handle(const vs::Packet& p, DWORD now) {
+    if (aborted) return;
+    if (p.round != match.round) { AbortMatch(now, "an event belongs to a different round"); return; }
+    if (preparedResult.frozen && (p.kind == vs::kScoreAsk || p.kind == vs::kScore)) { AbortMatch(now, "a score arrived after result preparation"); return; }
     if ((p.kind == vs::kScoreAsk || p.kind == vs::kScore) &&
         (static_cast<uint32_t>(p.a) >= kScoreTypeLimit || static_cast<uint32_t>(p.b) > kScoreCountLimit)) {
         if (InterlockedIncrement(&eventsRefused) <= 8)
@@ -1091,10 +1417,48 @@ void Handle(const vs::Packet& p, DWORD now) {
         return;
     }
     switch (p.kind) {
+    case vs::kLoadReady:
+        if (!loaded.Mark(p.machine)) AbortMatch(now, "load readiness from outside the frozen roster");
+        break;
+    case vs::kStartRound:
+        if (!loadReadySent || match.stage != vs::Stage::Playing) { AbortMatch(now, "round release arrived before local readiness"); break; }
+        gameplayMatch = lobby::versusMatchId;
+        InterlockedExchange(&gameplayReady, 1);
+        Line("round %u released by host after the frozen roster loaded", match.round);
+        break;
+    case vs::kFinishReady:
+        if (!ResultAgrees(p.ref, p.machine)) { AbortMatch(now, "a participant result differs before commit"); break; }
+        if (!finish.Ready(p.machine, p.ref)) AbortMatch(now, "result readiness arrived outside prepare");
+        break;
+    case vs::kFinishCommit:
+        if (finish.phase != coop_versus_lifecycle::FinishPhase::Preparing || !finishReadySent) { AbortMatch(now, "result commit arrived before prepare"); break; }
+        // The authenticated host confirms every participant prepared.
+        finish.prepared.ready = finish.prepared.expected;
+        finish.Commit();
+        if (!JournalPhase(journal::Phase::CommitIntent)) { AbortMatch(now, "received commit could not be persisted locally"); break; }
+        if (!Results()) { AbortMatch(now, "the committed result could not be persisted locally"); break; }
+        finish.Done(machineIndex);
+        finishDoneSent = true;
+        Queue(Make(vs::kFinishDone), now);
+        break;
+    case vs::kFinishDone:
+        if (!finish.Done(p.machine)) AbortMatch(now, "result persistence arrived before commit");
+        break;
+    case vs::kFinishConfirm:
+        if (!finish.HasCommitted() || !finishDoneSent) { AbortMatch(now, "result confirmation arrived before local persistence"); break; }
+        if (!JournalPhase(journal::Phase::Confirmed)) { AbortMatch(now, "received result confirmation could not be persisted"); break; }
+        finish.persisted.ready = finish.persisted.expected;
+        finish.Confirm();
+        clientFinishAt = now;
+        break;
+    case vs::kRoundReady:
+        if (match.stage != vs::Stage::RoundOver) { AbortMatch(now, "round readiness arrived outside a round end"); break; }
+        roundReadyMask |= static_cast<uint8_t>(1u << p.machine);
+        break;
     case vs::kScoreAsk: {
         const uint32_t sm = Ptr(base + kScoreManager);
         const uint32_t iface = sm ? FindEntry(sm, p.ref) : 0;
-        if (!ScoringOn() || !iface) { InterlockedIncrement(&eventsDropped); break; }
+        if (!ScoringOn() || !iface) { InterlockedIncrement(&eventsDropped); AbortMatch(now, "a received score has no native entry"); break; }
         if (vs::IsObjective(static_cast<uint32_t>(p.a)) && mp::MachineOfRef(p.ref) != p.machine) { InterlockedIncrement(&eventsDropped); break; }
         HostApply(iface - 0x10, p.ref, static_cast<uint32_t>(p.a), static_cast<uint32_t>(p.b), p.other);
         break;
@@ -1102,15 +1466,16 @@ void Handle(const vs::Packet& p, DWORD now) {
     case vs::kScore: {
         const uint32_t sm = Ptr(base + kScoreManager);
         const uint32_t iface = sm ? FindEntry(sm, p.ref) : 0;
-        if (!ScoringOn() || !iface) { InterlockedIncrement(&eventsDropped); break; }
+        if (!ScoringOn() || !iface) { InterlockedIncrement(&eventsDropped); AbortMatch(now, "a replayed score has no native entry"); break; }
         ApplyEvent(iface - 0x10, static_cast<uint32_t>(p.a), static_cast<uint32_t>(p.b), p.other, true);
         InterlockedIncrement(&eventsReplayed);
         break;
     }
     case vs::kRoundEnd:
-        if (!cfg.rounds || !match.End(static_cast<uint8_t>(p.a), p.b, now)) break;
+        if (!cfg.rounds || !match.End(static_cast<uint8_t>(p.a), p.b, now)) { AbortMatch(now, "round end arrived in an invalid phase"); break; }
         Line("round %d over from the host, winner team %d", p.a, p.b);
         ReplayActivate(static_cast<uint8_t>(p.b));
+        roundScoringClosed = true;
         {
             char text[64];
             std::snprintf(text, sizeof(text), "ROUND %d: %s WIN", p.a, TeamName(p.b));
@@ -1118,10 +1483,12 @@ void Handle(const vs::Packet& p, DWORD now) {
         }
         break;
     case vs::kSwap:
-        if (cfg.rounds && match.round == 1) Swap(now);
+        if (cfg.rounds && match.round == 1 && match.stage == vs::Stage::RoundOver) Swap(now);
+        else AbortMatch(now, "side swap arrived before round one finished");
         break;
     case vs::kMatchOver:
-        if (cfg.rounds && match.stage != vs::Stage::MatchOver) { Results(); MatchOver(now); }
+        if (cfg.rounds && match.round == 2 && match.stage == vs::Stage::RoundOver && finish.Begin(lobby::versusMembers, now, p.ref)) Line("result prepare received: digest %016llX", p.ref);
+        else AbortMatch(now, "match end arrived before the second round finished");
         break;
     case vs::kRespawnAsk: {
         const uint32_t sel = Ptr(base + kSelector);
@@ -1470,13 +1837,15 @@ void Poll(DWORD now, bool running) {
 
 void Tick(DWORD now) {
     if (!installed) return;
-    vs::Packet batch[32];
+    NoteMatchArrival();
+    vs::Packet batch[64];
     unsigned n = 0;
     AcquireSRWLockExclusive(&inboxLock);
-    n = inboxCount;
-    std::memcpy(batch, inbox, n * sizeof(vs::Packet));
-    inboxCount = 0;
+    EnsureDeliveryLocked();
+    decltype(inbox)::Event event;
+    while (OnMap() && !pendingTransition && n < std::size(batch) && inbox.Pop(event)) batch[n++] = event.payload;
     ReleaseSRWLockExclusive(&inboxLock);
+    if (OnMap() && InterlockedCompareExchange(&deliveryFailed, 0, 0)) { AbortMatch(now, "reliable match delivery failed"); return; }
     for (unsigned i = 0; i < n; ++i) Handle(batch[i], now);
     // a client whose ask the host never answered comes back in place after 30 s
     if (askedAt && static_cast<LONG>(now - askedAt) > 30000) {   // signed: the hook stamps a fresh tick
@@ -1503,6 +1872,7 @@ void Tick(DWORD now) {
         Line("quit from the online pause menu: back to the menu");
         mpmap::ReturnToCampaign(now, "quit from the online pause menu");
     }
+    PollLoading(now);
     PollRounds(now);
     necrovision::Poll(now, OnMap() && Ptr(Ptr(base + kLevelManager) + 0x18) == 0x10 && !Restarting() && !LevelChangePending());
     if (OnMap() && Ptr(Ptr(base + kLevelManager) + 0x18) == 0x10 && !Restarting()) {
@@ -1639,6 +2009,18 @@ bool Hook(FILE* log, const char* name, uint32_t rva, void* fn, safetyhook::Inlin
     return false;
 }
 void Install(FILE* log, const std::string& ini) {
+    journalStatus = journal::Recover(mpnative::profilePath, mpnative::AwardMatchXp);
+    std::fprintf(log, "versus result journal: %s (%s); recovery does not start or join a game\n", journal::Name(journalStatus), journal::Path(mpnative::profilePath).c_str());
+    journal::File recovered;
+    if (journal::Load(mpnative::profilePath, recovered) == journal::Status::Ok) {
+        std::fprintf(log, "versus journal history: records %u generation %llu; oldest terminal records rotate after %u entries\n", recovered.count, recovered.generation, journal::kCapacity);
+        for (unsigned i = 0; i < recovered.count; ++i) {
+            const auto& record = recovered.records[i];
+            if (i + 1 != recovered.count && journal::Terminal(record.phase)) continue;
+            std::fprintf(log, "versus journal recovery record: match %016llX digest %016llX phase %u own %u host %u members %02X award %u baseline_xp %u baseline_match %016llX\n",
+                         record.match, record.digest, static_cast<unsigned>(record.phase), record.own, record.host, record.members, record.earned, record.before.xp, record.before.last);
+        }
+    }
     const char* f = ini.c_str();
     cfg.mpBits = GetPrivateProfileIntA("Versus", "MpBits", 1, f) != 0;
     cfg.scoring = GetPrivateProfileIntA("Versus", "Scoring", 1, f) != 0;
@@ -1664,6 +2046,8 @@ void Install(FILE* log, const std::string& ini) {
     cfg.roundWin = GetPrivateProfileIntA("VersusPoints", "RoundWin", 1000, f);
     cfg.bothRounds = GetPrivateProfileIntA("VersusPoints", "BothRounds", 2000, f);
     if (!mpnative::enabled) { std::fprintf(log, "versus match off (not in this release)\n"); return; }
+    cutscene::EnsureLoadingInputHook(log);
+    hits::EnsureLoadingDamageHooks(log);
     bool all = true;
     for (size_t i = 0; i < std::size(kSigs); ++i) {
         unsigned char want[32]{}, have[32]{};
@@ -1738,7 +2122,47 @@ void Install(FILE* log, const std::string& ini) {
         if (g.key) std::fprintf(log, " %s=%d", g.name, g.slot);
     std::fprintf(log, "\n");
 }
+uint32_t ReadyCapabilities() {
+    namespace ready = coop_versus_ready;
+    uint32_t mask = 0;
+    if (mpnative::enabled) mask |= ready::Experimental;
+    if (necro::enabled && necro::registerNet && necro::wantPool && necro::nativeRespawn && necro::spawnHook &&
+        necro::requestRespawnHook && necro::playerByRefHook && necro::onlineRefGuardHook) mask |= ready::Necro;
+    if (mpnative::teamIndexHook && mpnative::teamCountHook) mask |= ready::Teams;
+    if (installed && journalStatus == journal::Status::Ok) mask |= ready::Match;
+    if (cfg.mpBits && resetHook && loadCompleteHook && lifetimeHook) mask |= ready::MpBits;
+    if (cfg.scoring && entryEventHook && victimHook && attackerHook && tuningHook && combatTextHook) mask |= ready::Scoring;
+    if (cfg.rounds && activateHook) mask |= ready::Rounds;
+    if (cfg.nativeRespawn && requestHook && issueHook) mask |= ready::Respawn;
+    if (cfg.teamGroups) mask |= ready::TeamGroups;
+    if (checkpoint::enabled && checkpoint::installed && checkpoint::restartHook) mask |= ready::Checkpoint;
+    if (gate::NativeStartInstalled()) mask |= ready::NativeStart;
+    if (objective_native::Installed()) mask |= ready::Objectives;
+    if (versus_spawns::Installed()) mask |= ready::Spawns;
+    if (LoadingHooksReady()) mask |= ready::LoadingGuard;
+    return mask;
+}
+int LaunchReady(const char* mapName, char* why, int whySize, char* fix, int fixSize) {
+    if (journalStatus != journal::Status::Ok) {
+        if (why && whySize > 0) std::snprintf(why, static_cast<size_t>(whySize), "previous Versus result needs attention: %s", journal::Name(journalStatus));
+        if (fix && fixSize > 0) std::snprintf(fix, static_cast<size_t>(fixSize), "preserve DS2Profile.ini and its .versus.journal file; inspect recovery diagnostics before another Versus match");
+        return 0;
+    }
+    const int map = mapName ? coop_mpmap::MapIndex(mapName) : -1;
+    if (map < 0 || !versus_spawns::SupportedMap(static_cast<unsigned>(map))) {
+        if (why && whySize > 0) std::snprintf(why, static_cast<size_t>(whySize), "this map has no verified native Versus spawn catalog");
+        if (fix && fixSize > 0) std::snprintf(fix, static_cast<size_t>(fixSize), "choose one of the seven multiplayer maps available on every PC");
+        return 0;
+    }
+    const uint32_t missing = coop_versus_ready::Missing(ReadyCapabilities());
+    if (why && whySize > 0) std::snprintf(why, static_cast<size_t>(whySize), "%s", coop_versus_ready::Reason(missing));
+    if (fix && fixSize > 0) std::snprintf(fix, static_cast<size_t>(fixSize), "%s", missing ? coop_versus_ready::Fix(missing) : "");
+    return missing ? 0 : 1;
+}
 void WriteDiagnostics(FILE* log) {
+    std::fprintf(log, "versus loading guard: held %d hooks %d input %ld health %ld direct %ld prop %ld\n", LoadingHold() ? 1 : 0, LoadingHooksReady() ? 1 : 0,
+                 InterlockedCompareExchange(&cutscene::loadingInputBlocked, 0, 0), InterlockedCompareExchange(&hits::loadingHealthBlocked, 0, 0),
+                 InterlockedCompareExchange(&hits::loadingDirectBlocked, 0, 0), InterlockedCompareExchange(&hits::loadingPropBlocked, 0, 0));
     if (!installed) return;
     static LONG last = -1;
     const LONG sum = InterlockedCompareExchange(&bitsSet, 0, 0) * 3 + InterlockedCompareExchange(&bitsCleared, 0, 0) * 5 + InterlockedCompareExchange(&received, 0, 0) +
@@ -1746,16 +2170,19 @@ void WriteDiagnostics(FILE* log) {
                      InterlockedCompareExchange(&activations, 0, 0) * 13 + InterlockedCompareExchange(&groupJoins, 0, 0) * 17 +
                      InterlockedCompareExchange(&nativeDeaths, 0, 0) * 19 + InterlockedCompareExchange(&faults, 0, 0) * 23 + InterlockedCompareExchange(&entriesBuilt, 0, 0) * 29 +
                      InterlockedCompareExchange(&dropListsSwapped, 0, 0) * 31 + InterlockedCompareExchange(&ammoMapped, 0, 0) * 37 +
-                     InterlockedCompareExchange(&ammoUnmapped, 0, 0) * 41;
+                     InterlockedCompareExchange(&ammoUnmapped, 0, 0) * 41 + InterlockedCompareExchange(&refused, 0, 0) + InterlockedCompareExchange(&inboxFull, 0, 0);
     if (sum == last) return;
     last = sum;
+    std::fprintf(log, "versus validation sender=%ld payload=%ld inbox_full=%ld\n",
+                 InterlockedCompareExchange(&invalidSender, 0, 0), InterlockedCompareExchange(&invalidPayload, 0, 0), InterlockedCompareExchange(&inboxFull, 0, 0));
     std::fprintf(log, "versus bits ours=%d set=%ld cleared=%ld late_clears=%ld timer_zeroes=%ld body_flags=%ld inventory_opens=%ld faults=%ld\n", bitsOurs ? 1 : 0,
                  InterlockedCompareExchange(&bitsSet, 0, 0), InterlockedCompareExchange(&bitsCleared, 0, 0), InterlockedCompareExchange(&lateClears, 0, 0),
                  InterlockedCompareExchange(&timerZeroes, 0, 0), InterlockedCompareExchange(&bodyFlags, 0, 0), InterlockedCompareExchange(&inventoryOpens, 0, 0),
                  InterlockedCompareExchange(&faults, 0, 0));
     std::fprintf(log, "versus traffic sent=%ld received=%ld duplicates=%ld refused=%ld in:", InterlockedCompareExchange(&sent, 0, 0),
                  InterlockedCompareExchange(&received, 0, 0), InterlockedCompareExchange(&duplicates, 0, 0), InterlockedCompareExchange(&refused, 0, 0));
-    for (uint8_t k = 1; k <= 8; ++k) std::fprintf(log, " %s=%ld", vs::KindName(k), InterlockedCompareExchange(&kindsIn[k], 0, 0));
+    for (uint8_t k = 1; k <= vs::kFinishConfirm; ++k) std::fprintf(log, " %s=%ld", vs::KindName(k), InterlockedCompareExchange(&kindsIn[k], 0, 0));
+    std::fprintf(log, " reliable_acks=%ld expired=%ld wrong_epoch=%ld failed=%ld match=%016llX", deliveryAcks, deliveryExpired, wrongEpoch, deliveryFailed, deliveryMatch);
     std::fprintf(log, "\n");
     std::fprintf(log, "versus scoring listener_opens=%ld entries=%ld renames=%ld events local=%ld forwarded=%ld applied=%ld replayed=%ld dropped=%ld victim_fixes=%ld "
                       "attacker_fixes=%ld tuning=%ld combat_text=%ld skipped=%ld scoreboard shows=%ld refused=%ld hides=%ld\n",

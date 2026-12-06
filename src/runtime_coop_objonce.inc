@@ -83,6 +83,9 @@ void Refresh() {
         hashes[n] = hash; names[n] = name && name[0] ? name : "(round clock)"; batchOf[n] = kCompletion; msgOf[n] = 0; ++n;
     };
     for (unsigned i = 0; i < 5; ++i) addCompletion(kComplete[i], kCompleteNames[i]);
+    uint64_t versusMatch=0;uint8_t versusRound=0;unsigned versusMap=7;bool versusReady=false;
+    if(_stricmp(map,"mp_solar")==0&&versus::NativeStartContext(versusMatch,versusRound,versusMap,versusReady)&&versusMap==4)
+        addCompletion(gate::NameHash("spawn_coordinates"),"spawn_coordinates");
     unsigned clock = 0;
     for (const auto& m : ds2::kObjectiveMaps)
         if (_stricmp(m.map, map) == 0)
