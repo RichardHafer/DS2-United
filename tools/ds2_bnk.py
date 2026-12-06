@@ -14,9 +14,11 @@ relocation list):
   action header: name pointer, root node pointer, then the name string
   node: type u8, child count u8; children at +0x0C. Leaf: type 0x16, no
         children, leaf id i16 at +2, timing block at +4, owner at +0x0C
-  timing block: start, end, step (f32); retail clips use end = (frames-1)*step
+  timing block: start, end, step (f32); end = (frames-1)*step for one-shots,
+        frames*step for loops
   owner (marker 0x0C): +0 sdbm(action name), +8 frames, +0x10 extra channel
-        count, +0x18 rig mask hash, +0x2C channel layout, +0x34/+0x38 events;
+        count, +0x18 rig mask hash, +0x1C looping, +0x28 movement bone,
+        +0x2C channel layout, +0x34/+0x38 events;
         the channel stream starts at owner+0x40
   relocation list: u32 field offsets, descending, then a zero
 
@@ -27,12 +29,15 @@ then translation x, y, z. A record starts with u16 (count << 4 | family):
   0..3  polynomial of that degree, coefficients f32 from +1 every 3 bytes
         (each overlaps the byte before it), highest degree first
   4     count raw f32 from +2
-  5     segments: u16 prelude (layouts with prelude), then count child
-        records sharing one end sample with the next
+  5     segments: u16 prelude (layouts with prelude; the record's size in
+        bytes, head included), then count child records sharing one end
+        sample with the next
   6, 7  bias f32 at +1, scale f32 at +4, then u8 / u16 codes from +8
   C, D  constant 0 / 1
-The writer emits only families 4, 7, 0, C and D, all of which occur at the
-top level of retail 0x80000004 clips.
+Modes 'raw' and 'quantized' emit families 4, 7, 0, C and D. Mode 'segments'
+packs like the retail player banks: constant channels as one degree 0
+record, moving ones as family 5 records of polynomial and u8/u16 children
+within an error bound per channel.
 """
 from __future__ import annotations
 
@@ -417,9 +422,203 @@ def _constant_u8(value: float, high: int, count: int, command: int):
     return head + bytes([best[2]]) * count if head else None
 
 
-def encode_channel(samples, mode: str = "quantized") -> bytes:
+def _bits(value: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", value))[0]
+
+
+def _from_bits(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits & 0xFFFFFFFF))[0]
+
+
+def _nearest_low_byte(value: float, byte: int) -> float:
+    """The float32 nearest to `value` whose lowest byte is `byte` (at most
+    128 ulp away)."""
+    bits = _bits(value)
+    base = (bits & ~0xFF) | byte
+    best = None
+    for candidate in (base - 0x100, base, base + 0x100):
+        if not 0 <= candidate <= 0xFFFFFFFF:
+            continue
+        # stay within the same sign so the step stays one ulp block
+        if (candidate >> 31) != (bits >> 31):
+            continue
+        result = _from_bits(candidate)
+        if not math.isfinite(result):
+            continue
+        if best is None or abs(result - value) < abs(best - value):
+            best = result
+    return best if best is not None else _from_bits(base)
+
+
+SEGMENT_FAMILIES = (0, 1, 2, 3, 6, 7)
+MAX_CHILD = 512
+
+
+def _horner32(coefficients, count):
+    import numpy as np
+    x = np.arange(count, dtype=np.float32)
+    value = np.full(count, coefficients[0], dtype=np.float32)
+    for c in coefficients[1:]:
+        value = value * x + np.float32(c)
+    return value.astype(np.float64)
+
+
+def _poly_child(ys, degree: int, tol: float):
+    """A polynomial child for ys within tol, or None. Coefficient k's lowest
+    byte is the byte before it (the command's high byte, then the previous
+    coefficient's top byte), so each coefficient is forced in turn and the
+    lower ones refit around it."""
+    import numpy as np
+    count = len(ys)
+    if count > MAX_COUNT or degree > max(0, count - 1):
+        return None
+    command = (count << 4) | degree
+    x = np.arange(count, dtype=np.float64)
+    low = (command >> 8) & 0xFF
+    fixed = []
+    residual = np.asarray(ys, dtype=np.float64).copy()
+    for k in range(degree + 1):
+        power = degree - k
+        if power == 0:
+            c = float((residual.max() + residual.min()) / 2.0)
+        else:
+            # least squares over x^power..x^0, keep the top coefficient
+            basis = np.vstack([x ** p for p in range(power, -1, -1)]).T
+            c = float(np.linalg.lstsq(basis, residual, rcond=None)[0][0])
+        c = _nearest_low_byte(f32(c), low)
+        fixed.append(c)
+        low = _bits(c) >> 24
+        residual = residual - c * x ** power
+    values = _horner32(fixed, count)
+    if not np.all(np.isfinite(values)) or float(np.max(np.abs(values - ys))) > tol:
+        return None
+    out = bytearray(5 + 3 * degree)
+    struct.pack_into("<H", out, 0, command)
+    for i, c in enumerate(fixed):
+        raw = struct.pack("<f", c)
+        if out[1 + 3 * i] != raw[0]:
+            raise BankError("polynomial bytes do not overlap")
+        out[1 + 3 * i:5 + 3 * i] = raw
+    return bytes(out), values
+
+
+def _quantized_child(ys, family: int, tol: float):
+    import numpy as np
+    count = len(ys)
+    if count > MAX_COUNT:
+        return None
+    levels = 255 if family == 6 else 0xFFFF
+    command = count << 4
+    low, top_value = float(np.min(ys)), float(np.max(ys))
+    bias = _with_low_byte(low, (command >> 8) & 0xFF, upward=False)
+    if not math.isfinite(bias):
+        return None
+    scale = _with_low_byte(max((top_value - bias) / levels, 1e-30), _bits(bias) >> 24, upward=True)
+    if not math.isfinite(scale) or scale <= 0.0:
+        return None
+    codes = np.rint((np.asarray(ys) - bias) / scale)
+    if codes.min() < 0 or codes.max() > levels:
+        return None
+    b32, s32 = np.float32(bias), np.float32(scale)
+    values = (b32 + s32 * codes.astype(np.float32)).astype(np.float64)
+    if float(np.max(np.abs(values - ys))) > tol:
+        return None
+    head = _quantized_head(command, family, bias, scale)
+    if head is None:
+        return None
+    body = bytes(codes.astype(np.uint8)) if family == 6 else struct.pack("<%dH" % count, *codes.astype(np.int64).tolist())
+    return head + body, values
+
+
+def _child(ys, family: int, tol: float):
+    return _poly_child(ys, family, tol) if family <= 3 else _quantized_child(ys, family, tol)
+
+
+def _longest(values, start: int, family: int, tol: float):
+    """Longest child of `family` from `start` within tol: grow by doubling,
+    then bisect. Returns (end sample, record) or None."""
+    n = len(values)
+    limit = min(n - 1, start + MAX_CHILD - 1)
+    good = None
+    length = max(1, family) if family <= 3 else 1   # a degree d child needs d + 1 samples
+    end = start + 1
+    while True:
+        end = min(start + length, limit)
+        got = _child(values[start:end + 1], family, tol)
+        if got is None:
+            break
+        good = (end, got[0])
+        if end == limit:
+            return good
+        length *= 2
+    lo = good[0] if good else start
+    hi = end
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        got = _child(values[start:mid + 1], family, tol)
+        if got is None:
+            hi = mid
+        else:
+            lo, good = mid, (mid, got[0])
+    return good
+
+
+def _segment_record(values, tol: float, prelude: int = 2):
+    """Family 5: children sharing one end sample, chosen greedily by bytes
+    per covered sample. None when it cannot beat the bound."""
+    n = len(values)
+    children, start = [], 0
+    while start < n - 1:
+        best = None
+        for family in SEGMENT_FAMILIES:
+            got = _longest(values, start, family, tol)
+            if got is None:
+                continue
+            end, record = got
+            cost = len(record) / (end - start)
+            if best is None or cost < best[0] - 1e-9 or (abs(cost - best[0]) < 1e-9 and end > best[1]):
+                best = (cost, end, record)
+        if best is None:
+            return None
+        children.append(best[2])
+        start = best[1]
+    if not children or len(children) > MAX_COUNT:
+        return None
+    size = 2 + prelude + sum(len(c) for c in children)
+    if size > 0xFFFF:
+        return None
+    head = struct.pack("<H", (len(children) << 4) | 5) + (struct.pack("<H", size) if prelude else b"")
+    return head + b"".join(children)
+
+
+def _encode_segments(values, tol: float, raw: bytes) -> bytes:
+    import numpy as np
+    ys = np.asarray(values, dtype=np.float64)
+    count = len(ys)
+    options = [raw]
+    if float(ys.max() - ys.min()) <= 2 * tol or count < 2:
+        # constant within the bound: one degree 0 record, its low byte nudged
+        got = _poly_child(ys, 0, tol)
+        if got is not None:
+            return got[0]
+    for family in SEGMENT_FAMILIES:
+        got = _child(ys, family, tol)
+        if got is not None:
+            options.append(got[0])
+    if count >= 3:
+        record = _segment_record(ys, tol)
+        if record is not None:
+            options.append(record)
+    return min(options, key=len)
+
+
+DEFAULT_TOLERANCE = (0.0002, 0.0002)   # quaternion log component, translation in rig units
+
+
+def encode_channel(samples, mode: str = "quantized", tol: float | None = None) -> bytes:
     """One top-level record. mode: 'raw' keeps every float32 exactly,
-    'quantized' stores u16 codes (error at most range/131070)."""
+    'quantized' stores u16 codes (error at most range/131070), 'segments'
+    packs within `tol` per sample."""
     count = len(samples)
     if not 1 <= count <= MAX_COUNT:
         raise BankError("a channel needs 1..%d samples, got %d" % (MAX_COUNT, count))
@@ -435,6 +634,8 @@ def encode_channel(samples, mode: str = "quantized") -> bytes:
     raw = struct.pack("<H", command | 0x4) + struct.pack("<%df" % count, *values)
     if mode == "raw":
         return raw
+    if mode == "segments":
+        return _encode_segments(values, DEFAULT_TOLERANCE[0] if tol is None else tol, raw)
     if all(v == values[0] for v in values):
         # a degree 0 polynomial is exact only when the float's first byte
         # already equals the command's high byte; otherwise u8 codes absorb it
@@ -471,9 +672,11 @@ def _reusable(record, samples, frames) -> bool:
     return end == len(record) and values == list(samples)
 
 
-def encode_stream(clip: Clip, rig: Rig, mode: str = "quantized") -> bytes:
+def encode_stream(clip: Clip, rig: Rig, mode: str = "quantized", tolerances: dict | None = None) -> bytes:
     """The channel stream. A channel whose samples still equal the record it
-    was read from keeps that record byte for byte."""
+    was read from keeps that record byte for byte. tolerances: bone index ->
+    (rotation, translation) bound for mode 'segments' (DEFAULT_TOLERANCE for
+    bones left out; extras use the translation bound)."""
     if clip.layout != LAYOUT_QLOG:
         raise BankError("the writer only emits layout 0x80000004")
     bones = rig.masks[clip.mask]
@@ -484,9 +687,15 @@ def encode_stream(clip: Clip, rig: Rig, mode: str = "quantized") -> bytes:
     if any(len(clip.bones[bone]) != 7 for bone in bones):
         raise BankError("every bone needs 7 channels")
     keys += [(("extra", i), samples) for i, samples in enumerate(clip.extras)]
+    tolerances = tolerances or {}
     for key, samples in keys:
         record = clip.records.get(key)
-        out += record if _reusable(record, samples, clip.frames) else encode_channel(samples, mode)
+        if _reusable(record, samples, clip.frames):
+            out += record
+            continue
+        bone, channel = key
+        rotation, translation = tolerances.get(bone, DEFAULT_TOLERANCE)
+        out += encode_channel(samples, mode, rotation if bone != "extra" and channel < 4 else translation)
     return bytes(out)
 
 
@@ -519,44 +728,98 @@ class _Appender:
         return bytes(self.body) + struct.pack("<%dI" % (len(fields) + 1), *fields, 0)
 
 
-def _owner_header(name_hash: int, clip: Clip) -> bytes:
-    """A marker 0x0C owner with no events. +0x20 (-1.0), +0x24 (0x7E3F) and
-    +0x28 (1) carry the values of 92 of the 98 retail player cutscene owners;
-    their meaning is unknown."""
-    header = struct.pack("<IIIIIIIIfIIIIII", name_hash, 0x0C, clip.frames, 0, len(clip.extras), 0, clip.mask, 0,
-                         -1.0, 0x7E3F, 1, clip.layout, 0, 0, 0)
+def is_happy(data: bytes, node: int) -> list:
+    """The engine's root node check (ChrCntl_AnimNode_s::IsHappy, called by
+    AnimState::ChangeState; DS3 PC 0xB10C60, DS2 Xbox 0x828F4500). A state
+    whose root fails it is never entered and the figure keeps its bind pose.
+    Returns the reasons it fails, empty when it passes."""
+    kind, count = data[node], struct.unpack_from("<b", data, node + 1)[0]
+    node_id = struct.unpack_from("<h", data, node + 2)[0]
+    first = _u32(data, node + 0x0C)
+    bad = []
+    if kind >= 0x24:
+        bad.append("kind %d" % kind)
+    if not 0 < count < 8:
+        bad.append("children %d" % count)
+    if not 0 <= node_id < 0x80:
+        bad.append("node id %d" % node_id)
+    if first <= node:
+        bad.append("first child 0x%X not behind node 0x%X" % (first, node))
+    elif first >= node + 0x200:
+        bad.append("first child 0x%X past node 0x%X + 0x200" % (first, node))
+    return bad
+
+
+def check_bank(data: bytes) -> list:
+    """Offline gate for a written bank: root rule on every action, owner
+    hashes, relocations and owner order. Empty when the bank is fine."""
+    bank = read_bank(data)
+    bad = []
+    for action in bank.actions:
+        reasons = is_happy(data, action.root)
+        if reasons:
+            bad.append("%s: %s" % (action.name, ", ".join(reasons)))
+        for leaf in action.leaves:
+            if _u32(data, leaf.owner) != sdbm(action.name):
+                bad.append("%s: owner hash" % action.name)
+    if bank.relocations != sorted(bank.relocations, reverse=True):
+        bad.append("relocations not descending")
+    for at in bank.relocations:
+        if not (4 <= at <= bank.body_end - 4 and _u32(data, at) < len(data)):
+            bad.append("relocation 0x%X" % at)
+    owners = bank.owners + [bank.body_end]
+    if owners != sorted(owners):
+        bad.append("owners out of order")
+    if bank.body_end % 16:
+        bad.append("body end not aligned")
+    return bad
+
+
+def _owner_header(name_hash: int, clip: Clip, loop: bool = False, movement: int = 0) -> bytes:
+    """A marker 0x0C owner with no events. +0x1C is bLooping, +0x28 the
+    movement bone (retail NPC banks 0, the player cutscene owners 1);
+    +0x20 (-1.0) and +0x24 (0x7E3F) as in every retail owner."""
+    header = struct.pack("<IIIIIIIIfIIIIII", name_hash, 0x0C, clip.frames, 0, len(clip.extras), 0, clip.mask,
+                         1 if loop else 0, -1.0, 0x7E3F, movement, clip.layout, 0, 0, 0)
     return header + bytes([FILLER]) * 4
 
 
-def _put_owner(appender: _Appender, name_hash: int, clip: Clip, rig: Rig, mode: str) -> int:
-    return appender.put(_owner_header(name_hash, clip) + encode_stream(clip, rig, mode))
+def clip_timing(clip: Clip, loop: bool) -> tuple:
+    """Retail rule over the one-leaf clips: a loop ends at frames * step, a
+    one-shot at (frames - 1) * step."""
+    return (0.0, (clip.frames if loop else clip.frames - 1) * clip.step, clip.step)
 
 
-def _put_leaf(appender: _Appender, owner: int, clip: Clip, leaf_id: int = 1) -> int:
-    timing = appender.put(struct.pack("<3f", 0.0, (clip.frames - 1) * clip.step, clip.step) + bytes([FILLER]) * 4)
-    leaf = appender.put(struct.pack("<BBhIII", LEAF_NODE, 0, leaf_id, 0, 0, 0))
-    appender.pointer(leaf + 4, timing)
+def _put_nodes(appender: _Appender, name: str, clip: Clip, loop: bool) -> tuple:
+    """Action header, root with its parameter block, leaf with its timing, in
+    that order: the root must sit before its leaf and within 0x200 bytes."""
+    header = appender.put(bytes(8) + bytes([FILLER]) * 8 + name.encode("ascii") + bytes(1))
+    root = appender.put(struct.pack("<BBhIII", 0x02, 1, 0, 0, 0, 0) + bytes(8) + bytes([FILLER]) * 8)
+    leaf = appender.put(struct.pack("<BBhIII", LEAF_NODE, 0, 1, 0, 0, 0)
+                        + struct.pack("<3f", *clip_timing(clip, loop)) + bytes([FILLER]) * 4)
+    appender.pointer(header, header + 0x10)
+    appender.pointer(header + 4, root)
+    appender.pointer(root + 4, root + 0x10)
+    appender.pointer(root + 0x0C, leaf)
+    appender.pointer(leaf + 4, leaf + 0x10)
+    return header, leaf
+
+
+def _put_owner(appender: _Appender, leaf: int, name: str, clip: Clip, rig: Rig, mode: str, loop: bool,
+               stream: bytes | None = None) -> int:
+    owner = appender.put(_owner_header(sdbm(name), clip, loop) + (stream if stream is not None else encode_stream(clip, rig, mode)))
     appender.pointer(leaf + 0x0C, owner)
-    return leaf
+    return owner
 
 
-def add_action(bank_data: bytes, name: str, clip: Clip, rig: Rig, mode: str = "quantized") -> bytes:
+def add_action(bank_data: bytes, name: str, clip: Clip, rig: Rig, mode: str = "quantized", loop: bool = False) -> bytes:
     """A copy of the bank with one more action holding `clip`."""
     bank = read_bank(bank_data)
     if any(action.name == name or sdbm(action.name) == sdbm(name) for action in bank.actions):
         raise BankError("action %r (or its hash) exists already" % name)
     appender = _Appender(bank)
-    owner = _put_owner(appender, sdbm(name), clip, rig, mode)
-    leaf = _put_leaf(appender, owner, clip)
-    # root: a one-child node with an empty parameter block, as in retail
-    block = appender.put(bytes(8) + bytes([FILLER]) * 8)
-    root = appender.put(struct.pack("<BBhIII", 0x02, 1, 0, 0, 0, 0))
-    appender.pointer(root + 4, block)
-    appender.pointer(root + 0x0C, leaf)
-    name_bytes = name.encode("ascii") + b"\x00"
-    header = appender.put(bytes(8) + bytes([FILLER]) * 8 + name_bytes)
-    appender.pointer(header, header + 0x10)
-    appender.pointer(header + 4, root)
+    header, leaf = _put_nodes(appender, name, clip, loop)
+    owner = _put_owner(appender, leaf, name, clip, rig, mode, loop)
     actions = [_u32(bank.data, _u32(bank.data, 0x28) + 4 * i) for i in range(len(bank.actions))] + [header]
     table = appender.put(bytes(4 * len(actions)))
     for i, target in enumerate(actions):
@@ -591,37 +854,39 @@ def set_priority(bank_data: bytes, action_name: str, priority: int) -> bytes:
 BANK_SET_HASH = 0x805E58C4   # +0x08 of every retail player bank
 
 
-def new_bank(clips: dict, rig: Rig, mode: str = "quantized", bank_set: int = BANK_SET_HASH) -> bytes:
+def new_bank(clips: dict, rig: Rig, mode: str = "quantized", bank_set: int = BANK_SET_HASH,
+             loops: dict | None = None, streams: dict | None = None) -> bytes:
     """A bank holding only `clips` (action name -> Clip) for `rig`'s skeleton,
-    shaped like a retail player bank without transitions."""
+    laid out like a retail one-leaf bank without transitions: header, action
+    table, owner table, per action its header, root and leaf, owners last.
+    loops: action name -> looping; clips left out are one-shots.
+    streams: action name -> channel stream encoded beforehand."""
     if not clips:
         raise BankError("a bank needs at least one clip")
     if len({sdbm(name) for name in clips}) != len(clips):
         raise BankError("two clip names share one hash")
-    header = bytearray(struct.pack("<20I", 0, 9, bank_set, rig.skeleton_hash, 0, 0, 0, 1, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+    loops = loops or {}
+    count = len(clips)
+    header = bytearray(struct.pack("<20I", 0, 9, bank_set, rig.skeleton_hash, 0, 0, 0, 1, 2, count, 0, count,
+                                   0, 0, 0, 0, 0, 0, 0, 0))
     header[0x44:0x50] = bytes([FILLER]) * 12
     appender = _Appender(Bank(bytes(header) + struct.pack("<I", 0), 0x50, [], rig.skeleton_hash, [], []))
     appender.pointer(0x40, 0x44)   # empty table, as in retail
-    headers, owners = [], []
+    action_table = appender.put(bytes(4 * count))
+    owner_table = appender.put(bytes(4 * count))
+    appender.align()
+    appender.pointer(0x28, action_table)
+    appender.pointer(0x30, owner_table)
+    appender.pointer(0x38, len(appender.body))   # no transitions: a valid empty array at the first action
+    placed = []
     for name, clip in clips.items():
-        owner = _put_owner(appender, sdbm(name), clip, rig, mode)
-        leaf = _put_leaf(appender, owner, clip)
-        block = appender.put(bytes(8) + bytes([FILLER]) * 8)
-        root = appender.put(struct.pack("<BBhIII", 0x02, 1, 0, 0, 0, 0))
-        appender.pointer(root + 4, block)
-        appender.pointer(root + 0x0C, leaf)
-        action = appender.put(bytes(8) + bytes([FILLER]) * 8 + name.encode("ascii") + b"\x00")
-        appender.pointer(action, action + 0x10)
-        appender.pointer(action + 4, root)
-        headers.append(action)
-        owners.append(owner)
-    for count_at, table_at, targets in ((0x24, 0x28, headers), (0x2C, 0x30, owners)):
-        table = appender.put(bytes(4 * len(targets)))
-        for i, target in enumerate(targets):
-            appender.pointer(table + 4 * i, target)
-        struct.pack_into("<I", appender.body, count_at, len(targets))
-        appender.pointer(table_at, table)
-    appender.pointer(0x38, _u32(appender.body, 0x28))   # no transitions; a valid empty array
+        loop = bool(loops.get(name, False))
+        header_at, leaf = _put_nodes(appender, name, clip, loop)
+        placed.append((header_at, leaf, name, clip, loop))
+    for i, (header_at, leaf, name, clip, loop) in enumerate(placed):
+        owner = _put_owner(appender, leaf, name, clip, rig, mode, loop, (streams or {}).get(name))
+        appender.pointer(action_table + 4 * i, header_at)
+        appender.pointer(owner_table + 4 * i, owner)
     return appender.finish()
 
 
@@ -636,8 +901,11 @@ def replace_leaf(bank_data: bytes, action_name: str, clip: Clip, rig: Rig, mode:
         raise BankError("action %r has %d matching leaves" % (action_name, len(leaves)))
     old = leaves[0]
     appender = _Appender(bank)
-    owner = _put_owner(appender, _u32(bank.data, old.owner), clip, rig, mode)
-    timing = appender.put(struct.pack("<3f", 0.0, (clip.frames - 1) * clip.step, clip.step) + bytes([FILLER]) * 4)
+    standard = _u32(bank.data, old.owner + 4) in STANDARD_MARKERS
+    loop = standard and bool(_u32(bank.data, old.owner + 0x1C))
+    movement = _u32(bank.data, old.owner + 0x28) if standard else 1
+    owner = appender.put(_owner_header(_u32(bank.data, old.owner), clip, loop, movement) + encode_stream(clip, rig, mode))
+    timing = appender.put(struct.pack("<3f", *clip_timing(clip, loop)) + bytes([FILLER]) * 4)
     appender.pointer(old.node + 4, timing)
     appender.pointer(old.node + 0x0C, owner)
     owners = bank.owners + [owner]

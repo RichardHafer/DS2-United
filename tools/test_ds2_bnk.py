@@ -8,6 +8,7 @@ For every clip of layout 0x80000004:
     old actions still decode unchanged, and the external decoder accepts the new bank
   * quantized mode stays within range/65000 per channel
   * replace_leaf points the old action at the new owner
+  * every retail root and every root we write passes the engine's IsHappy rule
 """
 import math
 import struct
@@ -62,6 +63,10 @@ for path in sorted(BANKS.glob("*.bnk")):
     except bnk.BankError as exc:
         failures.append("%s: read %s" % (path.name, exc))
         continue
+    # retail roots obey the engine's rule too; a miss here means the rule is wrong, not the writer
+    for action in bank.actions:
+        if bnk.is_happy(data, action.root):
+            failures.append("%s %s: retail root fails IsHappy" % (path.name, action.name))
     for action in bank.actions:
         for leaf in action.leaves:
             info = bnk.owner_info(data, leaf.owner)
@@ -102,6 +107,12 @@ for path in sorted(BANKS.glob("*.bnk")):
             clip = bnk.Clip(clip.frames, clip.layout, clip.mask, clip.bones, clip.extras, clip.step)
             out = bnk.add_action(data, name, clip, rig, mode="raw")
             new_bank = bnk.read_bank(out)
+            happy = bnk.is_happy(out, new_bank.action(name).root)
+            if happy:
+                failures.append("%s %s: appended root fails IsHappy: %s" % (path.name, name, ", ".join(happy)))
+            own = bnk.new_bank({name: clip}, rig, mode="raw")
+            if bnk.check_bank(own):
+                failures.append("%s %s: new bank fails check: %s" % (path.name, name, bnk.check_bank(own)))
             back = bnk.decode_owner(new_bank, new_bank.action(name).leaves[0].owner, rig)
             if any(not same([f32(v) for v in a], b) for a, b in zip(ours, flat(back))):
                 failures.append("%s %s: raw round trip changed samples" % (path.name, action.name))
